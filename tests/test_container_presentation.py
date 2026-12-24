@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import test_cli
 
@@ -248,7 +249,21 @@ class ContainerPresentationTests(test_cli.ShimCLITestCase):
         self.assertEqual(and_keys.returncode, 0, and_keys.stderr)
         self.assertEqual(and_keys.stdout.splitlines(), ["worker-1"])
 
-        # ancestor= matches repository:tag, exact image, short 12-char ID, and ORs repeats.
+        # Give each container a distinct image digest so ancestor ID prefix matching is selective.
+        state_path = Path(self.env["FAKE_CONTAINER_STATE"])
+        state = json.loads(state_path.read_text())
+        state["containers"]["model"]["configuration"]["image"]["descriptor"]["digest"] = (
+            "sha256:" + "a" * 64
+        )
+        state["containers"]["worker-1"]["configuration"]["image"]["descriptor"]["digest"] = (
+            "sha256:" + "b" * 64
+        )
+        state["containers"]["worker-2"]["configuration"]["image"]["descriptor"]["digest"] = (
+            "sha256:" + "c" * 64
+        )
+        state_path.write_text(json.dumps(state))
+
+        # ancestor= matches repository:tag, exact image, short 12-char ID, sha256: prefix, and ORs repeats.
         anc_latest = self.docker(
             "ps", "-a", "-q", "-f", "ancestor=alpine:latest"
         )
@@ -273,10 +288,26 @@ class ContainerPresentationTests(test_cli.ShimCLITestCase):
             "ps", "-a", "-q", "-f", "ancestor=" + ("a" * 12)
         )
         self.assertEqual(anc_short_id.returncode, 0, anc_short_id.stderr)
-        self.assertEqual(
-            set(anc_short_id.stdout.splitlines()),
-            {"model", "worker-1", "worker-2"},
+        self.assertEqual(anc_short_id.stdout.splitlines(), ["model"])
+
+        anc_sha_prefix = self.docker(
+            "ps", "-a", "-q", "-f", "ancestor=sha256:bbbb"
         )
+        self.assertEqual(anc_sha_prefix.returncode, 0, anc_sha_prefix.stderr)
+        self.assertEqual(anc_sha_prefix.stdout.splitlines(), ["worker-1"])
+
+        # Negative cases: overly short / non-hex ancestor values and empty volume= must not false-match.
+        for non_matching in (
+            "ancestor=s",
+            "ancestor=sha256:",
+            "ancestor=a",
+            "ancestor=db",
+            "volume=",
+        ):
+            with self.subTest(non_matching=non_matching):
+                empty = self.docker("ps", "-a", "-q", "-f", non_matching)
+                self.assertEqual(empty.returncode, 0, empty.stderr)
+                self.assertEqual(empty.stdout.strip(), "")
 
     def test_ps_invalid_name_regex_fails_fast_with_zero_containers(self) -> None:
         self.clear_container_calls()

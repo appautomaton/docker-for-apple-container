@@ -55,6 +55,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -79,7 +80,6 @@ from ._runtime import (
     _select_image_variant,
     _split_long,
     _tmpfs_path,
-    _translate_volume,
     _without_cidr,
 )
 
@@ -167,6 +167,14 @@ UNSUPPORTED_SERVICE_KEYS = {
     "security_opt": "security_opt is not supported by Apple container",
     "pids_limit": "pids_limit is not supported by Apple container",
     "mem_reservation": "mem_reservation is not supported by Apple container",
+    "pull_policy": "pull_policy is not supported by Apple container",
+    "links": "legacy links are not supported (service-name discovery is automatic)",
+    "group_add": "group_add is not supported by Apple container",
+    "ipc": "ipc mode is not supported by Apple container",
+    "pid": "pid namespace mode is not supported by Apple container",
+    "oom_score_adj": "oom_score_adj is not supported by Apple container",
+    "cpu_shares": "cpu_shares is not supported by Apple container (use cpus)",
+    "runtime": "custom runtime is not supported by Apple container",
 }
 
 SUPPORTED_BUILD_KEYS = {
@@ -236,10 +244,6 @@ _HEX_ESCAPES: dict[str, int] = {"x": 2, "u": 4, "U": 8}
 _HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 
 
-def _can_open_quote(text: str, idx: int) -> bool:
-    return idx == 0 or text[idx - 1] in (" ", "\t", "[", "{", ",", ":")
-
-
 def _scan_quoted(text: str, start: int) -> int:
     """Return index of the closing quote matching ``text[start]``."""
     quote = text[start]
@@ -281,18 +285,113 @@ def _is_seq_line(content: str) -> bool:
 
 
 def _strip_comment(line: str) -> str:
-    """Drop a trailing ``#`` comment, respecting quotes."""
+    """Drop a trailing ``#`` comment, respecting YAML quoted scalars."""
     i = 0
     n = len(line)
+    expect_scalar = True
+    flow_depth = 0
+    seen_block_colon = False
+    after_quote = False
     while i < n:
         ch = line[i]
-        if ch in ("'", '"') and _can_open_quote(line, i):
-            i = _scan_quoted(line, i) + 1
+        if ch in (" ", "\t"):
+            i += 1
             continue
         if ch == "#" and (i == 0 or line[i - 1] in (" ", "\t")):
             return line[:i]
+        if expect_scalar:
+            if ch in ("'", '"'):
+                i = _scan_quoted(line, i) + 1
+                expect_scalar = False
+                after_quote = True
+                continue
+            if ch in ("[", "{"):
+                flow_depth += 1
+                expect_scalar = True
+                after_quote = False
+                i += 1
+                continue
+            if (
+                flow_depth == 0
+                and not seen_block_colon
+                and ch == "-"
+                and (i + 1 == n or line[i + 1] in (" ", "\t"))
+            ):
+                expect_scalar = True
+                after_quote = False
+                i += 1
+                continue
+            if flow_depth > 0 and ch in ("]", "}"):
+                flow_depth -= 1
+                expect_scalar = False
+                after_quote = False
+                i += 1
+                continue
+            expect_scalar = False
+            after_quote = False
+            if (
+                flow_depth == 0
+                and not seen_block_colon
+                and ch == ":"
+                and (i + 1 == n or line[i + 1] in (" ", "\t"))
+            ):
+                seen_block_colon = True
+                expect_scalar = True
+            i += 1
+            continue
+
+        if flow_depth > 0:
+            if ch in ("]", "}"):
+                flow_depth -= 1
+                after_quote = False
+            elif ch == ",":
+                expect_scalar = True
+                after_quote = False
+            elif ch == ":" and (
+                i + 1 == n
+                or line[i + 1] in (" ", "\t", ",", "]", "}")
+                or after_quote
+            ):
+                expect_scalar = True
+                after_quote = False
+            else:
+                after_quote = False
+            i += 1
+            continue
+
+        if (
+            not seen_block_colon
+            and ch == ":"
+            and (i + 1 == n or line[i + 1] in (" ", "\t"))
+        ):
+            seen_block_colon = True
+            expect_scalar = True
+            after_quote = False
+        else:
+            after_quote = False
         i += 1
     return line
+
+
+def _reject_block_scalar_header(content: str) -> None:
+    """Reject ``|``/``>`` block-scalar headers before scanning subsequent body lines."""
+    cur = content
+    while _is_seq_line(cur):
+        cur = cur[1:].strip()
+        if not cur:
+            return
+    if cur and cur[0] in ("|", ">"):
+        raise ShimError(
+            f"compose: YAML block scalars are not supported near {cur!r}",
+            64,
+        )
+    if not cur.startswith(("[", "{")):
+        kv = _split_key(cur)
+        if kv is not None and kv[1] and kv[1][0] in ("|", ">"):
+            raise ShimError(
+                f"compose: YAML block scalars are not supported near {kv[1]!r}",
+                64,
+            )
 
 
 def _logical_lines(text: str) -> list[tuple[int, str]]:
@@ -329,6 +428,7 @@ def _logical_lines(text: str) -> list[tuple[int, str]]:
                 "compose: inline YAML document markers ('--- ...') are not supported",
                 64,
             )
+        _reject_block_scalar_header(content)
         out.append((indent, content))
     return out
 
@@ -338,12 +438,11 @@ def _split_key(content: str, *, flow: bool = False) -> tuple[str, str] | None:
     i = 0
     n = len(content)
     after_quote = False
+    if n > 0 and content[0] in ("'", '"'):
+        i = _scan_quoted(content, 0) + 1
+        after_quote = True
     while i < n:
         ch = content[i]
-        if ch in ("'", '"') and _can_open_quote(content, i):
-            i = _scan_quoted(content, i) + 1
-            after_quote = True
-            continue
         if ch == ":" and (
             i + 1 == n
             or content[i + 1] in (" ", "\t")
@@ -392,9 +491,9 @@ def _unescape_double_quoted(inner: str) -> str:
                     64,
                 )
             codepoint = int(hex_part, 16)
-            if codepoint > 0x10FFFF:
+            if codepoint > 0x10FFFF or 0xD800 <= codepoint <= 0xDFFF:
                 raise ShimError(
-                    f"compose: out-of-range Unicode escape \\{esc}{hex_part}",
+                    f"compose: invalid Unicode scalar value \\{esc}{hex_part}",
                     64,
                 )
             out.append(chr(codepoint))
@@ -436,17 +535,28 @@ def _scalar(token: str) -> Any:
 def _find_matching_flow_end(token: str) -> int:
     """Return index of the closing delimiter matching ``token[0]`` (``[`` or ``{``)."""
     stack: list[str] = []
+    expect_scalar = True
+    after_quote = False
     i = 0
     n = len(token)
     while i < n:
         ch = token[i]
-        if ch in ("'", '"') and _can_open_quote(token, i):
+        if ch in (" ", "\t"):
+            i += 1
+            continue
+        if ch in ("'", '"') and expect_scalar:
             i = _scan_quoted(token, i) + 1
+            expect_scalar = False
+            after_quote = True
             continue
         if ch == "[":
             stack.append("]")
+            expect_scalar = True
+            after_quote = False
         elif ch == "{":
             stack.append("}")
+            expect_scalar = True
+            after_quote = False
         elif ch in ("]", "}"):
             if not stack or stack[-1] != ch:
                 raise ShimError(
@@ -456,6 +566,21 @@ def _find_matching_flow_end(token: str) -> int:
             stack.pop()
             if not stack:
                 return i
+            expect_scalar = False
+            after_quote = False
+        elif ch == ",":
+            expect_scalar = True
+            after_quote = False
+        elif ch == ":" and (
+            i + 1 == n
+            or token[i + 1] in (" ", "\t", ",", "]", "}")
+            or after_quote
+        ):
+            expect_scalar = True
+            after_quote = False
+        else:
+            expect_scalar = False
+            after_quote = False
         i += 1
     raise ShimError(f"compose: unclosed flow collection in {token!r}", 64)
 
@@ -465,21 +590,29 @@ def _split_flow(body: str) -> list[str]:
     parts: list[str] = []
     stack: list[str] = []
     buf: list[str] = []
+    expect_scalar = True
+    after_quote = False
     i = 0
     n = len(body)
     while i < n:
         ch = body[i]
-        if ch in ("'", '"') and _can_open_quote(body, i):
+        if ch in ("'", '"') and expect_scalar:
             end = _scan_quoted(body, i)
             buf.append(body[i : end + 1])
             i = end + 1
+            expect_scalar = False
+            after_quote = True
             continue
         if ch == "[":
             stack.append("]")
             buf.append(ch)
+            expect_scalar = True
+            after_quote = False
         elif ch == "{":
             stack.append("}")
             buf.append(ch)
+            expect_scalar = True
+            after_quote = False
         elif ch in ("]", "}"):
             if not stack or stack[-1] != ch:
                 raise ShimError(
@@ -488,6 +621,8 @@ def _split_flow(body: str) -> list[str]:
                 )
             stack.pop()
             buf.append(ch)
+            expect_scalar = False
+            after_quote = False
         elif ch == "," and not stack:
             item = "".join(buf).strip()
             if not item:
@@ -497,8 +632,26 @@ def _split_flow(body: str) -> list[str]:
                 )
             parts.append(item)
             buf = []
+            expect_scalar = True
+            after_quote = False
+        elif ch == ",":
+            buf.append(ch)
+            expect_scalar = True
+            after_quote = False
+        elif ch == ":" and (
+            i + 1 == n
+            or body[i + 1] in (" ", "\t", ",", "]", "}")
+            or after_quote
+        ):
+            buf.append(ch)
+            expect_scalar = True
+            after_quote = False
+        elif ch in (" ", "\t"):
+            buf.append(ch)
         else:
             buf.append(ch)
+            expect_scalar = False
+            after_quote = False
         i += 1
     if stack:
         raise ShimError(f"compose: unclosed flow delimiter in {body!r}", 64)
@@ -532,7 +685,7 @@ def _parse_value(token: str) -> Any:
                 )
             raw_key, raw_val = kv
             _validate_raw_key(raw_key, part)
-            result[str(_scalar(raw_key))] = _parse_value(raw_val) if raw_val else None
+            result[_as_str(_scalar(raw_key))] = _parse_value(raw_val) if raw_val else None
         return result
     if token[0] in ("|", ">"):
         raise ShimError(
@@ -589,7 +742,7 @@ def _parse_map(lines: list[tuple[int, str]], i: int, indent: int) -> tuple[dict[
             raise ShimError(f"compose: expected 'key: value' near {content!r}", 64)
         raw_key, rest = kv
         _validate_raw_key(raw_key, content)
-        key = str(_scalar(raw_key))
+        key = _as_str(_scalar(raw_key))
         i += 1
         if rest:
             result[key] = _parse_value(rest)
@@ -626,7 +779,25 @@ def _parse_seq(lines: list[tuple[int, str]], i: int, indent: int) -> tuple[list[
         ws_after_dash = after_dash[: len(after_dash) - len(after_dash.lstrip(" \t"))]
         has_tab_after_dash = "\t" in ws_after_dash
         item_indent = indent + 1 + len(ws_after_dash)
-        if _split_key(item) is not None and not item.startswith(("[", "{")):
+        if _is_seq_line(item):
+            if has_tab_after_dash and i < len(lines) and lines[i][0] > indent:
+                raise ShimError(
+                    f"compose: tab after '-' with continuation lines is not supported near {content!r}",
+                    64,
+                )
+            sub: list[tuple[int, str]] = [(item_indent, item)]
+            while i < len(lines) and lines[i][0] > indent:
+                sub.append(lines[i])
+                i += 1
+            value, sub_end = _parse_seq(sub, 0, item_indent)
+            if sub_end != len(sub):
+                raise ShimError(
+                    f"compose: unexpected indentation near {sub[sub_end][1]!r}",
+                    64,
+                )
+            result.append(value)
+            continue
+        if not item.startswith(("[", "{")) and _split_key(item) is not None:
             # A mapping that begins inline after the dash: gather its inline
             # entry plus any deeper continuation lines into one synthetic map.
             if has_tab_after_dash and i < len(lines) and lines[i][0] > indent:
@@ -634,7 +805,7 @@ def _parse_seq(lines: list[tuple[int, str]], i: int, indent: int) -> tuple[list[
                     f"compose: tab after '-' with continuation lines is not supported near {content!r}",
                     64,
                 )
-            sub: list[tuple[int, str]] = [(item_indent, item)]
+            sub = [(item_indent, item)]
             while i < len(lines) and lines[i][0] > indent:
                 sub.append(lines[i])
                 i += 1
@@ -1148,6 +1319,20 @@ def _compose_port_to_publish(port: Any) -> str:
         )
         if not host_ip:
             host_ip = "0.0.0.0"
+        elif "[" in host_ip or "]" in host_ip:
+            if not (
+                host_ip.startswith("[")
+                and host_ip.endswith("]")
+                and "[" not in host_ip[1:-1]
+                and "]" not in host_ip[1:-1]
+                and len(host_ip) > 2
+            ):
+                raise ShimError(
+                    f"compose: invalid host_ip {host_ip!r} in {port!r}",
+                    64,
+                )
+        elif ":" in host_ip:
+            host_ip = f"[{host_ip}]"
         proto = ""
         if port.get("protocol") is not None:
             proto_raw = _as_str(port["protocol"]).strip().lower()
@@ -1454,8 +1639,7 @@ def _classify_and_translate_volume(
                         )
                         warned_set.add(marker)
             host = _resolve_host_path(source, project.directory)
-            mode = "ro" if read_only else ""
-            return _translate_volume(_join_volume(host, target, mode)), None
+            return _bind_mount_args(host, target, read_only, entry), None
         if vol_type == "volume":
             source = _as_str(entry.get("source")).strip()
             if not source:
@@ -1494,10 +1678,10 @@ def _classify_and_translate_volume(
     if not source or not target:
         raise ShimError(f"compose: invalid volume entry: {text!r}", 64)
     mode = ":".join(parts[2:]) if len(parts) > 2 else ""
+    readonly = _parse_volume_mode(mode, text)
     if _is_host_path(source):
         host = _resolve_host_path(source, project.directory)
-        return _translate_volume(_join_volume(host, target, mode)), None
-    readonly = _parse_volume_mode(mode, text)
+        return _bind_mount_args(host, target, readonly, text), None
     args = _named_volume_args(
         source,
         target,
@@ -1516,8 +1700,20 @@ def _resolve_host_path(source: str, project_dir: str) -> str:
     return os.path.normpath(os.path.join(project_dir, expanded))
 
 
-def _join_volume(source: str, target: str, mode: str) -> str:
-    return f"{source}:{target}:{mode}" if mode else f"{source}:{target}"
+def _bind_mount_args(
+    host: str, target: str, readonly: bool, raw: Any
+) -> list[str]:
+    if not host or not target:
+        raise ShimError(f"compose: invalid volume entry: {raw!r}", 64)
+    if "," in host or "," in target:
+        raise ShimError(
+            f"Apple container --mount does not support commas in mount path: {raw!r}",
+            64,
+        )
+    mount = f"type=bind,source={host},target={target}"
+    if readonly:
+        mount += ",readonly"
+    return ["--mount", mount]
 
 
 def _named_volume_args(
@@ -1619,11 +1815,15 @@ def _validate_service_spec(
         _as_bool(spec["tty"], field=f"services.{service.name}.tty")
     if "stdin_open" in spec:
         _as_bool(spec["stdin_open"], field=f"services.{service.name}.stdin_open")
-    if BOOT_HOSTS_KEY in spec:
+    if spec.get(BOOT_HOSTS_KEY) is not None:
         _as_bool(
             spec[BOOT_HOSTS_KEY],
             field=f"services.{service.name}.{BOOT_HOSTS_KEY}",
         )
+    if spec.get("entrypoint") is not None:
+        _command_list(spec["entrypoint"])
+    if spec.get("command") is not None:
+        _command_list(spec["command"])
     if spec.get("shm_size") is not None:
         _normalize_memory(_as_str(spec["shm_size"]))
     cpus, memory = _resource_limits(spec)
@@ -1814,7 +2014,10 @@ def _command_list(value: Any) -> list[str]:
     # Compose splits string commands with shell *lexical* rules — it does NOT
     # wrap them in `sh -c` (that's Dockerfile shell form, a different layer).
     # `command: --log-dir /data` must reach the image ENTRYPOINT as two args.
-    return shlex.split(_as_str(value))
+    try:
+        return shlex.split(_as_str(value))
+    except ValueError as exc:
+        raise ShimError(f"compose: invalid shell command syntax: {exc}", 64)
 
 
 def _resource_limits(spec: dict[str, Any]) -> tuple[str, str]:
@@ -2328,7 +2531,7 @@ def _boot_hosts_lines(
     """
     if not service.depends_on:
         return []
-    if BOOT_HOSTS_KEY in service.spec and not _as_bool(
+    if service.spec.get(BOOT_HOSTS_KEY) is not None and not _as_bool(
         service.spec[BOOT_HOSTS_KEY],
         field=f"services.{service.name}.{BOOT_HOSTS_KEY}",
     ):
@@ -2665,15 +2868,15 @@ def cmd_up(
         resource = _ensure_named_volume(project, vol_key)
         ensured_volumes.add(resource)
 
-    # Idempotent: clear this project's previous containers before recreating.
-    existing = _project_containers(project.name)
-    if only:
-        wanted = set(only)
-        existing = [
-            r
-            for r in existing
-            if (r.get("labels") or {}).get(LABEL_SERVICE) in wanted
-        ]
+    # Idempotent: clear this project's previous containers in reverse dependency
+    # order before recreating.
+    existing = _ordered_project_containers(
+        project.name,
+        definition=project,
+        only=only,
+        reverse=True,
+        allow_missing=True,
+    )
     if existing:
         rm_rc = _remove_containers(existing)
         if rm_rc != 0:
@@ -2772,7 +2975,25 @@ def cmd_down(
     if only:
         return rc  # partial down never tears down shared infrastructure
 
+    external_networks: set[str] = set()
+    external_volumes: set[str] = set()
+    if definition is not None:
+        for net_key, net_spec in definition.networks.items():
+            resource, is_external = _resolve_resource_name(
+                definition.name, net_key, net_spec, kind="network"
+            )
+            if is_external:
+                external_networks.add(resource)
+        for vol_key, vol_spec in definition.volumes.items():
+            resource, is_external = _resolve_resource_name(
+                definition.name, vol_key, vol_spec, kind="volume"
+            )
+            if is_external:
+                external_volumes.add(resource)
+
     for network in _load_labeled_resources("network", project_name):
+        if network in external_networks:
+            continue
         result = _run_container_capture(["network", "rm", network])
         if result.returncode == 0:
             print(f"Removed network {network}")
@@ -2782,6 +3003,8 @@ def cmd_down(
 
     if remove_volumes:
         for volume in _load_labeled_resources("volume", project_name):
+            if volume in external_volumes:
+                continue
             result = _run_container_capture(["volume", "rm", volume])
             if result.returncode == 0:
                 print(f"Removed volume {volume}")
@@ -3268,8 +3491,37 @@ def _stream_logs(project: Project | None, services: list[Any], *, follow: bool) 
     stop_event = threading.Event()
     children: list[subprocess.Popen[str]] = []
     threads: list[threading.Thread] = []
+    first_error: int | None = None
+    broken_pipe = False
+    sigterm_received = False
+
+    def _reap_proc(proc: subprocess.Popen[str]) -> None:
+        if proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+        if proc.poll() is None:
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=0.5)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
 
     def _follow_prefixed(label: str, name: str) -> None:
+        nonlocal first_error, broken_pipe
         if stop_event.is_set():
             return
         try:
@@ -3278,34 +3530,53 @@ def _stream_logs(project: Project | None, services: list[Any], *, follow: bool) 
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
+                errors="replace",
             )
-        except OSError:
+        except OSError as exc:
+            with proc_lock:
+                if first_error is None:
+                    first_error = 1
+            _warn(f"failed to stream logs for {name}: {exc}")
             return
         with proc_lock:
             if stop_event.is_set():
-                try:
-                    proc.terminate()
-                except OSError:
-                    pass
-                return
-            children.append(proc)
+                early_stop = True
+            else:
+                early_stop = False
+                children.append(proc)
+        if early_stop:
+            _reap_proc(proc)
+            return
         assert proc.stdout is not None
         try:
             for line in proc.stdout:
                 if stop_event.is_set():
                     break
-                with output_lock:
-                    sys.stdout.write(f"{label}  | {line}")
-                    sys.stdout.flush()
+                if not line.endswith("\n"):
+                    line += "\n"
+                try:
+                    with output_lock:
+                        sys.stdout.write(f"{label}  | {line}")
+                        sys.stdout.flush()
+                except BrokenPipeError:
+                    with proc_lock:
+                        broken_pipe = True
+                    stop_event.set()
+                    break
         finally:
             try:
                 proc.stdout.close()
             except OSError:
                 pass
             try:
-                proc.wait(timeout=1.0)
+                rc = proc.wait(timeout=1.0)
             except (subprocess.TimeoutExpired, OSError):
-                pass
+                rc = None
+            if not stop_event.is_set() and rc not in (None, 0):
+                norm_rc = 128 + (-rc) if rc < 0 else rc
+                with proc_lock:
+                    if first_error is None:
+                        first_error = norm_rc
 
     def _terminate_children() -> None:
         stop_event.set()
@@ -3336,6 +3607,21 @@ def _stream_logs(project: Project | None, services: list[Any], *, follow: bool) 
                 except (subprocess.TimeoutExpired, OSError):
                     pass
 
+    previous_sigterm: Any = None
+    installed_sigterm = False
+    if threading.current_thread() is threading.main_thread():
+        prev = signal.getsignal(signal.SIGTERM)
+        if prev != signal.SIG_IGN:
+            previous_sigterm = prev
+
+            def _on_sigterm(_signum: int, _frame: Any) -> None:
+                nonlocal sigterm_received
+                sigterm_received = True
+                stop_event.set()
+
+            signal.signal(signal.SIGTERM, _on_sigterm)
+            installed_sigterm = True
+
     for label, name in targets:
         thread = threading.Thread(
             target=_follow_prefixed, args=(label, name), daemon=True
@@ -3343,16 +3629,28 @@ def _stream_logs(project: Project | None, services: list[Any], *, follow: bool) 
         thread.start()
         threads.append(thread)
     try:
-        while any(thread.is_alive() for thread in threads):
+        while not stop_event.is_set() and any(thread.is_alive() for thread in threads):
             for thread in threads:
-                thread.join(timeout=0.1)
+                if stop_event.is_set():
+                    break
+                thread.join(timeout=0.05)
     except KeyboardInterrupt:
         _terminate_children()
         for thread in threads:
             thread.join(timeout=1.0)
         return 130
     finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         _terminate_children()
+        for thread in threads:
+            thread.join(timeout=1.0)
+    if sigterm_received:
+        return 143
+    if broken_pipe:
+        return 141
+    if first_error is not None:
+        return first_error
     return 0
 
 
@@ -3491,11 +3789,18 @@ def _dispatch(
         opts = _parse_flags(
             sub_args, bools={"-d", "--detach", "--build", "--no-build"}
         )
+        build_flag = opts.flag("--build")
+        no_build_flag = opts.flag("--no-build")
+        if build_flag and no_build_flag:
+            raise ShimError(
+                "compose: --build and --no-build cannot be used together",
+                64,
+            )
         return cmd_up(
             project(),
             detach=opts.flag("-d") or opts.flag("--detach"),
-            build=opts.flag("--build"),
-            no_build=opts.flag("--no-build"),
+            build=build_flag,
+            no_build=no_build_flag,
             only=opts.positionals,
         )
     if sub == "down":

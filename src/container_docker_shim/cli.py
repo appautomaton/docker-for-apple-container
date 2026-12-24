@@ -11,43 +11,32 @@ import uuid
 from typing import Any
 
 from ._runtime import (
-    DOCKER_ZERO_TIME as DOCKER_ZERO_TIME,
-    SUPPORTED_CONTAINER_VERSION as SUPPORTED_CONTAINER_VERSION,
-    ShimError as ShimError,
-    _consume_value as _consume_value,
-    _container_bin as _container_bin,
-    _debug as _debug,
-    _deep_get as _deep_get,
-    _die as _die,
-    _docker_state as _docker_state,
-    _host_image_platform as _host_image_platform,
-    _inspect_container_item as _inspect_container_item,
-    _is_host_path as _is_host_path,
-    _labels_from_item as _labels_from_item,
-    _load_container_rows as _load_container_rows,
-    _normalize_cpus as _normalize_cpus,
-    _normalize_list_item as _normalize_list_item,
-    _normalize_memory as _normalize_memory,
-    _normalize_mounts as _normalize_mounts,
-    _normalize_published_ports as _normalize_published_ports,
-    _normalize_resources as _normalize_resources,
-    _normalize_returncode as _normalize_returncode,
-    _parse_bool_flag as _parse_bool_flag,
-    _platform_tuple as _platform_tuple,
-    _print_completed as _print_completed,
-    _require_image_dict as _require_image_dict,
-    _require_image_size as _require_image_size,
-    _run_container_capture as _run_container_capture,
-    _run_container_passthrough as _run_container_passthrough,
-    _select_image_variant as _select_image_variant,
-    _split_long as _split_long,
-    _split_short_cluster as _split_short_cluster,
-    _take_value as _take_value,
-    _tmpfs_path as _tmpfs_path,
-    _translate_volume as _translate_volume,
-    _validate_image_configuration as _validate_image_configuration,
-    _validate_mount_spec as _validate_mount_spec,
-    _without_cidr as _without_cidr,
+    DOCKER_ZERO_TIME,
+    SUPPORTED_CONTAINER_VERSION,
+    ShimError,
+    _consume_value,
+    _debug,
+    _die,
+    _inspect_container_item,
+    _load_container_rows,
+    _normalize_cpus,
+    _normalize_list_item,
+    _normalize_memory,
+    _normalize_returncode,
+    _parse_bool_flag,
+    _print_completed,
+    _require_image_dict,
+    _require_image_size,
+    _run_container_capture,
+    _run_container_passthrough,
+    _select_image_variant,
+    _split_long,
+    _split_short_cluster,
+    _take_value,
+    _tmpfs_path,
+    _translate_volume,
+    _validate_image_configuration,
+    _validate_mount_spec,
 )
 
 
@@ -129,6 +118,26 @@ def _compile_ps_filters(filters: list[str]) -> _CompiledPsFilters:
     )
 
 
+_HEX_ID_RE = re.compile(r"[0-9a-f]+", re.ASCII)
+
+
+def _matches_image_id_prefix(short_image_id: str, wanted: str) -> bool:
+    if not short_image_id:
+        return False
+    if wanted.startswith("sha256:"):
+        suffix = wanted[7:]
+        return (
+            bool(suffix)
+            and _HEX_ID_RE.fullmatch(suffix) is not None
+            and short_image_id.startswith(suffix)
+        )
+    return (
+        len(wanted) >= 12
+        and _HEX_ID_RE.fullmatch(wanted) is not None
+        and short_image_id.startswith(wanted)
+    )
+
+
 def _matches_filter(
     row: dict[str, Any], compiled: _CompiledPsFilters
 ) -> bool:
@@ -167,14 +176,7 @@ def _matches_filter(
         )
         if not any(
             wanted in candidates
-            or (
-                bool(wanted)
-                and bool(image_id)
-                and (
-                    image_id.startswith(wanted)
-                    or short_image_id.startswith(wanted)
-                )
-            )
+            or _matches_image_id_prefix(short_image_id, wanted)
             for wanted in compiled.ancestors
         ):
             return False
@@ -192,7 +194,8 @@ def _matches_filter(
     if compiled.volumes:
         mounts = row.get("mounts") or []
         if not any(
-            wanted
+            bool(wanted)
+            and wanted
             in (
                 mount.get("Name", ""),
                 mount.get("Source", ""),
@@ -1067,6 +1070,32 @@ def cmd_port(argv: list[str]) -> int:
     return 0
 
 
+def _record_bool_opt(
+    opts: list[str],
+    bool_state: dict[str, bool],
+    bool_slots: dict[str, int],
+    flag: str,
+    enabled: bool,
+) -> None:
+    bool_state[flag] = enabled
+    if flag not in bool_slots:
+        bool_slots[flag] = len(opts)
+        opts.append(flag)
+
+
+def _finalize_bool_opts(
+    opts: list[str],
+    bool_state: dict[str, bool],
+    bool_slots: dict[str, int],
+) -> list[str]:
+    slot_indices = {idx: flag for flag, idx in bool_slots.items()}
+    return [
+        tok
+        for idx, tok in enumerate(opts)
+        if idx not in slot_indices or bool_state[slot_indices[idx]]
+    ]
+
+
 def _parse_run_options(
     argv: list[str],
 ) -> tuple[list[str], str, list[str], bool, str | None]:
@@ -1099,6 +1128,8 @@ def _parse_run_options(
     detach = False
     name = None
     opts: list[str] = []
+    bool_state: dict[str, bool] = {}
+    bool_slots: dict[str, int] = {}
     image = None
     command: list[str] = []
 
@@ -1129,11 +1160,21 @@ def _parse_run_options(
         if arg in ("-d", "--detach"):
             detach = _parse_bool_flag(arg, inline_value)
         elif arg in ("-i", "--interactive"):
-            if _parse_bool_flag(arg, inline_value):
-                opts.append("-i")
+            _record_bool_opt(
+                opts,
+                bool_state,
+                bool_slots,
+                "-i",
+                _parse_bool_flag(arg, inline_value),
+            )
         elif arg in ("-t", "--tty"):
-            if _parse_bool_flag(arg, inline_value):
-                opts.append("-t")
+            _record_bool_opt(
+                opts,
+                bool_state,
+                bool_slots,
+                "-t",
+                _parse_bool_flag(arg, inline_value),
+            )
         elif arg == "--name":
             value, i = _consume_value(tokens, i, "--name", inline_value)
             name = value
@@ -1208,15 +1249,20 @@ def _parse_run_options(
             opts.extend([arg, value])
             continue
         elif arg in bool_options:
-            if _parse_bool_flag(arg, inline_value):
-                opts.append(arg)
+            _record_bool_opt(
+                opts,
+                bool_state,
+                bool_slots,
+                arg,
+                _parse_bool_flag(arg, inline_value),
+            )
         else:
             raise ShimError(f"unsupported docker run option: {current}", 64)
         i += 1
 
     if image is None:
         raise ShimError("run requires an image", 64)
-    return opts, image, command, detach, name
+    return _finalize_bool_opts(opts, bool_state, bool_slots), image, command, detach, name
 
 
 def _print_new_container_id(
@@ -1247,6 +1293,8 @@ def cmd_run(argv: list[str]) -> int:
 
 def cmd_build(argv: list[str]) -> int:
     opts: list[str] = []
+    bool_state: dict[str, bool] = {}
+    bool_slots: dict[str, int] = {}
     context = "."
     saw_context = False
 
@@ -1325,8 +1373,14 @@ def cmd_build(argv: list[str]) -> int:
             opts.extend([arg, value])
             continue
         if arg in bool_options or arg == "-q":
-            if _parse_bool_flag(arg, inline_value):
-                opts.append("--quiet" if arg == "-q" else arg)
+            flag = "--quiet" if arg == "-q" else arg
+            _record_bool_opt(
+                opts,
+                bool_state,
+                bool_slots,
+                flag,
+                _parse_bool_flag(arg, inline_value),
+            )
         elif arg in {"--rm", "--force-rm"}:
             _parse_bool_flag(arg, inline_value)
             _debug(f"accepted no-op build option {arg}")
@@ -1347,15 +1401,15 @@ def cmd_build(argv: list[str]) -> int:
             return _die(f"unsupported docker build option: {current}", 64)
         i += 1
 
-    return _run_container_passthrough(["build", *opts, context])
+    final_opts = _finalize_bool_opts(opts, bool_state, bool_slots)
+    return _run_container_passthrough(["build", *final_opts, context])
 
 
 def _refresh_compose_hosts_after_start(idents: list[str], operation: str) -> None:
     if not idents:
         return
     try:
-        # Lazy import avoids the compose module's intentional dependency on
-        # the Docker-shaped CLI translation helpers in this module.
+        # Lazy import avoids loading compose machinery on non-compose commands.
         from .compose import refresh_hosts_for_started_containers
 
         refresh_hosts_for_started_containers(idents)
@@ -1507,8 +1561,9 @@ def cmd_rm(argv: list[str]) -> int:
 
 
 def cmd_exec(argv: list[str]) -> int:
-    interactive = False
     opts: list[str] = []
+    bool_state: dict[str, bool] = {}
+    bool_slots: dict[str, int] = {}
     ident = None
     command: list[str] = []
 
@@ -1534,15 +1589,17 @@ def cmd_exec(argv: list[str]) -> int:
             continue
         arg, value = _split_long(current)
         if arg in ("-d", "--detach"):
-            if _parse_bool_flag(arg, value):
-                opts.append("--detach")
+            _record_bool_opt(
+                opts, bool_state, bool_slots, "--detach", _parse_bool_flag(arg, value)
+            )
         elif arg in ("-i", "--interactive"):
-            if _parse_bool_flag(arg, value):
-                interactive = True
-                opts.append("-i")
+            _record_bool_opt(
+                opts, bool_state, bool_slots, "-i", _parse_bool_flag(arg, value)
+            )
         elif arg in ("-t", "--tty"):
-            if _parse_bool_flag(arg, value):
-                opts.append("-t")
+            _record_bool_opt(
+                opts, bool_state, bool_slots, "-t", _parse_bool_flag(arg, value)
+            )
         elif arg in ("--env", "-e"):
             val, i = _consume_value(tokens, i, arg, value)
             opts.extend(["-e", val])
@@ -1568,8 +1625,10 @@ def cmd_exec(argv: list[str]) -> int:
     if not command:
         return _die("exec requires a command", 64)
 
+    interactive = bool_state.get("-i", False)
+    final_opts = _finalize_bool_opts(opts, bool_state, bool_slots)
     return _run_container_passthrough(
-        ["exec", *opts, ident, *command],
+        ["exec", *final_opts, ident, *command],
         stdin=sys.stdin if interactive else subprocess.DEVNULL,
     )
 
@@ -1587,6 +1646,8 @@ def cmd_create(argv: list[str]) -> int:
 
 def cmd_logs(argv: list[str]) -> int:
     opts: list[str] = []
+    bool_state: dict[str, bool] = {}
+    bool_slots: dict[str, int] = {}
     ident = None
     tokens = list(argv)
     i = 0
@@ -1598,8 +1659,9 @@ def cmd_logs(argv: list[str]) -> int:
             continue
         arg, value = _split_long(current)
         if arg in ("-f", "--follow"):
-            if _parse_bool_flag(arg, value):
-                opts.append("--follow")
+            _record_bool_opt(
+                opts, bool_state, bool_slots, "--follow", _parse_bool_flag(arg, value)
+            )
         elif arg in ("-n", "--tail"):
             value, i = _consume_value(tokens, i, arg, value)
             # Docker's default `--tail all` maps to Apple's "omit -n" (print all).
@@ -1607,8 +1669,9 @@ def cmd_logs(argv: list[str]) -> int:
                 opts.extend(["-n", value])
             continue
         elif arg == "--boot":
-            if _parse_bool_flag(arg, value):
-                opts.append("--boot")
+            _record_bool_opt(
+                opts, bool_state, bool_slots, "--boot", _parse_bool_flag(arg, value)
+            )
         elif current.startswith("-"):
             return _die(
                 f"unsupported docker logs option for Apple container: {current}",
@@ -1619,7 +1682,8 @@ def cmd_logs(argv: list[str]) -> int:
         i += 1
     if ident is None:
         return _die("logs requires a container", 64)
-    return _run_container_passthrough(["logs", *opts, ident])
+    final_opts = _finalize_bool_opts(opts, bool_state, bool_slots)
+    return _run_container_passthrough(["logs", *final_opts, ident])
 
 
 def cmd_stats(argv: list[str]) -> int:
@@ -2047,18 +2111,22 @@ def _dispatch(argv: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        return _normalize_returncode(_dispatch(argv))
+        rc = _normalize_returncode(_dispatch(argv))
+        if sys.stdout is not None:
+            sys.stdout.flush()
+        return rc
     except ShimError as exc:
         return _die(str(exc), exc.code)
     except BrokenPipeError:
-        try:
-            devnull = os.open(os.devnull, os.O_WRONLY)
+        if sys.stdout is not None:
             try:
-                os.dup2(devnull, sys.stdout.fileno())
-            finally:
-                os.close(devnull)
-        except (OSError, ValueError, AttributeError):
-            pass
+                devnull = os.open(os.devnull, os.O_WRONLY)
+                try:
+                    os.dup2(devnull, sys.stdout.fileno())
+                finally:
+                    os.close(devnull)
+            except (OSError, ValueError, AttributeError):
+                pass
         return 141
     except KeyboardInterrupt:
         return 130

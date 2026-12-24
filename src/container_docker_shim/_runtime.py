@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-import decimal
+import fractions
 import json
 import os
 import platform as host_platform
@@ -18,7 +18,7 @@ from typing import Any
 DOCKER_ZERO_TIME = "0001-01-01T00:00:00Z"
 SUPPORTED_CONTAINER_VERSION = "1.8.0"
 
-_MEMORY_RE = re.compile(r"^(\d+(?:\.\d+)?)([a-zA-Z]*)$")
+_MEMORY_RE = re.compile(r"^(\d+(?:\.\d+)?)([a-zA-Z]*)$", re.ASCII)
 _MEMORY_SUFFIX_INDEX: dict[str, int] = {
     "": 0,
     "b": 0,
@@ -86,58 +86,86 @@ def _run_container_capture(
         )
 
 
+def _is_foreground_tty() -> bool:
+    try:
+        pgrp = os.getpgrp()
+    except OSError:
+        return False
+    for fd in (0, 1, 2):
+        try:
+            if os.isatty(fd) and os.tcgetpgrp(fd) == pgrp:
+                return True
+        except OSError:
+            continue
+    return False
+
+
 def _run_container_passthrough(args: list[str], *, stdin: Any = None) -> int:
     cmd = [_container_bin(), *args]
     _debug("container passthrough: " + json.dumps(cmd))
     stdin_stream = sys.stdin if stdin is None else stdin
-    try:
-        proc = subprocess.Popen(
-            cmd,
-            stdin=stdin_stream,
-            stdout=sys.stdout,
-            stderr=sys.stderr,
-        )
-    except FileNotFoundError:
-        raise ShimError(f"Apple container CLI not found: {_container_bin()}")
-    except BrokenPipeError:
-        return 141
-    except OSError as exc:
-        raise ShimError(
-            f"failed to run Apple container CLI ({_container_bin()}): {exc}"
-        )
 
+    proc: subprocess.Popen[Any] | None = None
+    pending_signals: list[int] = []
     previous_handlers: dict[int, Any] = {}
+    foreground_tty = _is_foreground_tty()
+
+    def _deliver_signal(signum: int) -> None:
+        if signum == signal.SIGINT and foreground_tty:
+            return
+        if proc is None:
+            pending_signals.append(signum)
+            return
+        if proc.poll() is None:
+            try:
+                proc.send_signal(signum)
+            except OSError:
+                pass
+
+    def _handle_signal(signum: int, _frame: Any) -> None:
+        _deliver_signal(signum)
+
     if threading.current_thread() is threading.main_thread():
-        def _forward_signal(signum: int, _frame: Any) -> None:
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            prev = signal.getsignal(sig)
+            if prev not in (signal.SIG_IGN, None):
+                previous_handlers[sig] = prev
+                signal.signal(sig, _handle_signal)
+
+    try:
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=stdin_stream,
+                stdout=sys.stdout,
+                stderr=sys.stderr,
+            )
+        except FileNotFoundError:
+            raise ShimError(f"Apple container CLI not found: {_container_bin()}")
+        except OSError as exc:
+            raise ShimError(
+                f"failed to run Apple container CLI ({_container_bin()}): {exc}"
+            )
+
+        while pending_signals:
+            sig = pending_signals.pop(0)
             if proc.poll() is None:
                 try:
-                    proc.send_signal(signum)
+                    proc.send_signal(sig)
                 except OSError:
                     pass
 
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            prev = signal.getsignal(sig)
-            if prev != signal.SIG_IGN:
-                previous_handlers[sig] = prev
-                signal.signal(sig, _forward_signal)
-
-    try:
-        while True:
-            try:
-                rc = proc.wait()
-                break
-            except KeyboardInterrupt:
-                if proc.poll() is None:
-                    try:
-                        proc.send_signal(signal.SIGINT)
-                    except OSError:
-                        pass
-    except BrokenPipeError:
-        return 141
-    except OSError as exc:
-        raise ShimError(
-            f"failed to wait on Apple container CLI ({_container_bin()}): {exc}"
-        )
+        try:
+            while True:
+                try:
+                    rc = proc.wait()
+                    break
+                except KeyboardInterrupt:
+                    _deliver_signal(signal.SIGINT)
+        except OSError as exc:
+            raise ShimError(
+                f"failed to wait on Apple container CLI ({_container_bin()}): {exc}"
+            )
     finally:
         for sig, prev in previous_handlers.items():
             signal.signal(sig, prev)
@@ -231,17 +259,17 @@ def _normalize_memory(value: str) -> str:
     if unit_idx is None:
         raise ShimError(f"unsupported memory unit in value: {value}", 64)
     try:
-        amount = decimal.Decimal(number_str)
-    except decimal.InvalidOperation:
+        amount = fractions.Fraction(number_str)
+    except ValueError:
         raise ShimError(f"unsupported memory value: {value}", 64)
 
-    while amount != amount.to_integral_value() and unit_idx > 0:
+    while amount.denominator != 1 and unit_idx > 0:
         amount *= 1024
         unit_idx -= 1
 
-    if amount != amount.to_integral_value():
+    if amount.denominator != 1:
         raise ShimError(f"unsupported fractional memory value: {value}", 64)
-    return f"{int(amount)}{_MEMORY_UNITS[unit_idx]}"
+    return f"{amount.numerator}{_MEMORY_UNITS[unit_idx]}"
 
 
 def _normalize_cpus(value: str) -> str:
@@ -260,24 +288,37 @@ def _is_host_path(source: str) -> bool:
 
 def _translate_volume(value: str) -> list[str]:
     parts = value.split(":")
-    if len(parts) < 2:
+    if len(parts) < 2 or len(parts) > 3:
         raise ShimError(f"unsupported volume syntax: {value}", 64)
     source = parts[0]
     target = parts[1]
     if not source or not target:
         raise ShimError(f"unsupported volume syntax: {value}", 64)
+    if not target.startswith("/"):
+        raise ShimError(
+            f"volume mount target must be an absolute path: {value}",
+            64,
+        )
     if "," in source or "," in target:
         raise ShimError(
             f"Apple container --mount does not support commas in mount path: {value}",
             64,
         )
+    if "=" in source or "=" in target:
+        raise ShimError(
+            f"Apple container --mount does not support '=' in mount path: {value}",
+            64,
+        )
 
-    mode_raw = ":".join(parts[2:]) if len(parts) > 2 else ""
-    modes = [
-        item.strip()
-        for item in mode_raw.replace(",", ":").split(":")
-        if item.strip()
-    ]
+    modes: list[str] = []
+    if len(parts) == 3:
+        mode_raw = parts[2]
+        if not mode_raw.strip():
+            raise ShimError(f"unsupported volume syntax: {value}", 64)
+        modes = [item.strip() for item in mode_raw.split(",") if item.strip()]
+        if not modes:
+            raise ShimError(f"unsupported volume syntax: {value}", 64)
+
     mode_set = set(modes)
     if "ro" in mode_set and "rw" in mode_set:
         raise ShimError(
@@ -309,15 +350,19 @@ def _validate_mount_spec(value: str) -> str:
         part = token.strip()
         if "=" in part:
             key, val = part.split("=", 1)
-            if key.strip().lower() in ("readonly", "ro") and val.strip().lower() in (
-                "false",
-                "0",
-            ):
-                raise ShimError(
-                    f"Apple container --mount does not support {part}; "
-                    "omit readonly for read-write mounts",
-                    64,
-                )
+            if key.strip().lower() in ("readonly", "ro"):
+                lowered = val.strip().lower()
+                if lowered in ("false", "0", "f"):
+                    raise ShimError(
+                        f"Apple container --mount does not support {part}; "
+                        "omit readonly for read-write mounts",
+                        64,
+                    )
+                if lowered not in ("true", "1", "t"):
+                    raise ShimError(
+                        f"invalid boolean value in --mount option: {part}",
+                        64,
+                    )
     return value
 
 

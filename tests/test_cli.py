@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import pty
 import signal
 import subprocess
 import sys
 import tempfile
+import termios
 import textwrap
 import time
 import unittest
@@ -1472,6 +1475,12 @@ class CLIContractTests(ShimCLITestCase):
             "/empty-target:",
             "/host:/data:ro,rw",
             "/host:/data:rw:ro",
+            "/a:b:/data",
+            "/a:b:c:/data",
+            "/host:/data:",
+            "/host:reltarget",
+            "/tmp/a=b:/data",
+            "/host:/tmp/a=b",
             "/a,b:/data",
             "/host:/a,b",
             "vol,name:/data",
@@ -1491,6 +1500,8 @@ class CLIContractTests(ShimCLITestCase):
             "type=volume,source=app_data,target=/data",
             "--mount",
             "type=bind,source=/host,target=/ro,readonly",
+            "--mount",
+            "type=bind,source=/host,target=/ro2,readonly=true",
             "alpine",
             "sleep",
             "infinity",
@@ -1501,9 +1512,14 @@ class CLIContractTests(ShimCLITestCase):
             'type=bind,"source=/a,b",target=/data',
             "type=bind,source=/host,target=/data,readonly=false",
             "type=bind,source=/host,target=/data,readonly=0",
+            "type=bind,source=/host,target=/data,readonly=f",
             "type=bind,source=/host,target=/data,ro=false",
             "type=bind,source=/host,target=/data,ro=0",
+            "type=bind,source=/host,target=/data,ro=f",
             "type=bind,source=/host,target=/data,READONLY=FALSE",
+            "type=bind,source=/host,target=/data,readonly=maybe",
+            "type=bind,source=/host,target=/data,readonly=",
+            "type=bind,source=/host,target=/data,ro=yes",
         )
         for spec in bad_mounts:
             with self.subTest(spec=spec):
@@ -1552,10 +1568,61 @@ class CLIContractTests(ShimCLITestCase):
                 call = self.container_calls()[-1]
                 self.assertEqual(call[call.index("--memory") + 1], expected)
 
-        for bad in ("1.3k", "1.5b", "-512m", "512x", "", "abc"):
+        for bad in (
+            "1.3k",
+            "1.5b",
+            "-512m",
+            "512x",
+            "",
+            "abc",
+            "1.0000000000000000000000000000001g",
+            "\u0665\u0661\u0662m",
+        ):
             with self.subTest(bad=bad):
                 r = self.docker("run", "--rm", "--memory", bad, "alpine", "true")
                 self.assertEqual(r.returncode, 64, r.stderr)
+
+    def test_contradicted_boolean_flags_last_flag_wins(self) -> None:
+        self.clear_container_calls()
+        run_res = self.docker(
+            "run",
+            "-it",
+            "--tty=false",
+            "--rm",
+            "--rm=false",
+            "--init",
+            "--init=false",
+            "alpine",
+            "true",
+        )
+        self.assertEqual(run_res.returncode, 0, run_res.stderr)
+        last_run = self.container_calls()[-1]
+        self.assertIn("-i", last_run)
+        self.assertNotIn("-t", last_run)
+        self.assertNotIn("--rm", last_run)
+        self.assertNotIn("--init", last_run)
+
+        self.docker("run", "-d", "--name", "bool-exec", "alpine", "sleep", "infinity")
+        self.clear_container_calls()
+        exec_res = self.docker(
+            "exec", "-i", "--interactive=false", "bool-exec", "cat", input_text="ignored\n"
+        )
+        self.assertEqual(exec_res.returncode, 0, exec_res.stderr)
+        last_exec = self.container_calls()[-1]
+        self.assertNotIn("-i", last_exec)
+        self.assertEqual(exec_res.stdout.strip(), "EXEC cat")
+
+        logs_res = self.docker("logs", "-f", "--follow=false", "--boot", "--boot=false", "bool-exec")
+        self.assertEqual(logs_res.returncode, 0, logs_res.stderr)
+        self.assertEqual(logs_res.stdout.strip(), "LOGS bool-exec")
+
+        build_args_file = self.root / "build-bool-cancel.json"
+        self.env["FAKE_CONTAINER_BUILD_ARGS"] = str(build_args_file)
+        build_res = self.docker(
+            "build", "--no-cache", "--no-cache=false", "-q", "--quiet=false", "."
+        )
+        self.assertEqual(build_res.returncode, 0, build_res.stderr)
+        self.assertEqual(json.loads(build_args_file.read_text()), ["build", "."])
 
     def test_combined_short_flags_and_attached_values(self) -> None:
         # run: combined bools, attached value flags, and untouched container command flags
@@ -1811,6 +1878,122 @@ class CLIContractTests(ShimCLITestCase):
                         proc.wait()
                 self.assertEqual(proc.returncode, expected_rc, err)
 
+    def test_passthrough_sigint_single_delivery_on_pty_and_forwarded_non_tty(self) -> None:
+        # 1. Controlling PTY: Ctrl-C delivers SIGINT via kernel to process group;
+        #    shim must NOT re-send a second SIGINT to the child.
+        pty_ready = self.root / "pty-ready"
+        pty_log = self.root / "pty-sigint.log"
+        pty_fake = self.root / "pty-sigint-container"
+        pty_fake.write_text(
+            f"#!{sys.executable}\n"
+            + textwrap.dedent(
+                f"""\
+                import signal, sys, time
+                from pathlib import Path
+                log = Path({str(pty_log)!r})
+                got_first = False
+                def handler(signum, frame):
+                    global got_first
+                    with log.open("a") as fh:
+                        fh.write("SIGINT\\n")
+                    got_first = True
+                signal.signal(signal.SIGINT, handler)
+                Path({str(pty_ready)!r}).write_text("ready")
+                deadline = time.monotonic() + 5.0
+                while not got_first and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                # Stay alive briefly so any spurious second SIGINT is observed.
+                time.sleep(0.25)
+                sys.exit(130 if got_first else 1)
+                """
+            )
+        )
+        pty_fake.chmod(0o755)
+        pty_env = dict(self.env, CONTAINER_DOCKER_SHIM_CONTAINER=str(pty_fake))
+        master_fd, slave_fd = pty.openpty()
+
+        def _attach_ctty() -> None:
+            os.setsid()
+            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+        try:
+            with subprocess.Popen(
+                [sys.executable, str(DOCKER), "logs", "-f", "pty-ctr"],
+                env=pty_env,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=subprocess.PIPE,
+                preexec_fn=_attach_ctty,
+                close_fds=True,
+                text=True,
+            ) as proc:
+                os.close(slave_fd)
+                slave_fd = -1
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while not pty_ready.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(pty_ready.exists(), "pty child did not start")
+                    os.write(master_fd, b"\x03")
+                    assert proc.stderr is not None
+                    err = proc.stderr.read()
+                    rc = proc.wait(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+            self.assertEqual(rc, 130, err)
+            self.assertEqual(pty_log.read_text().splitlines(), ["SIGINT"])
+        finally:
+            if slave_fd != -1:
+                os.close(slave_fd)
+            os.close(master_fd)
+
+        # 2. Non-TTY: shim forwards SIGINT to child.
+        notty_ready = self.root / "notty-ready"
+        notty_log = self.root / "notty-sigint.log"
+        notty_fake = self.root / "notty-sigint-container"
+        notty_fake.write_text(
+            f"#!{sys.executable}\n"
+            + textwrap.dedent(
+                f"""\
+                import signal, sys, time
+                from pathlib import Path
+                log = Path({str(notty_log)!r})
+                def handler(signum, frame):
+                    with log.open("a") as fh:
+                        fh.write("SIGINT\\n")
+                    sys.exit(130)
+                signal.signal(signal.SIGINT, handler)
+                Path({str(notty_ready)!r}).write_text("ready")
+                time.sleep(30)
+                """
+            )
+        )
+        notty_fake.chmod(0o755)
+        notty_env = dict(self.env, CONTAINER_DOCKER_SHIM_CONTAINER=str(notty_fake))
+        with subprocess.Popen(
+            [sys.executable, str(DOCKER), "logs", "-f", "notty-ctr"],
+            env=notty_env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            try:
+                deadline = time.monotonic() + 5.0
+                while not notty_ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(notty_ready.exists(), "non-tty child did not start")
+                proc.send_signal(signal.SIGINT)
+                _out, err = proc.communicate(timeout=5)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            self.assertEqual(proc.returncode, 130, err)
+            self.assertEqual(notty_log.read_text().splitlines(), ["SIGINT"])
+
     def test_oserror_on_unexecutable_container_binary_is_clean(self) -> None:
         bad_bin = self.root / "not-executable"
         bad_bin.write_text("#!/bin/sh\necho hi\n")
@@ -1823,6 +2006,28 @@ class CLIContractTests(ShimCLITestCase):
                 self.assertEqual(res.returncode, 1)
                 self.assertIn("failed to run Apple container CLI", res.stderr)
                 self.assertNotIn("Traceback", res.stderr)
+
+    def test_broken_pipe_small_output_exits_141_cleanly(self) -> None:
+        r_fd, w_fd = os.pipe()
+        os.close(r_fd)
+        try:
+            with subprocess.Popen(
+                [sys.executable, str(DOCKER), "--help"],
+                env=self.env,
+                stdout=w_fd,
+                stderr=subprocess.PIPE,
+                text=True,
+            ) as proc:
+                os.close(w_fd)
+                w_fd = -1
+                assert proc.stderr is not None
+                err = proc.stderr.read()
+                rc = proc.wait(timeout=5)
+        finally:
+            if w_fd != -1:
+                os.close(w_fd)
+        self.assertEqual(rc, 141, err)
+        self.assertEqual(err, "")
 
     def test_broken_pipe_exits_141_cleanly(self) -> None:
         # Generate enough rows so writing stdout reliably hits EPIPE after pipe closes.
@@ -1849,7 +2054,7 @@ class CLIContractTests(ShimCLITestCase):
                         "networks": [],
                     },
                 }
-                for idx in range(1500)
+                for idx in range(3000)
             }
         }
         Path(self.env["FAKE_CONTAINER_STATE"]).write_text(json.dumps(state))

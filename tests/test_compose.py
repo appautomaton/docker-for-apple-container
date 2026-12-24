@@ -240,6 +240,11 @@ if a[:1] == ["logs"]:
         print("line from " + name, flush=True)
         time.sleep(30)
         raise SystemExit(0)
+    if "--follow" in a and os.environ.get("FAKE_LOGS_BINARY_FAIL") == "1":
+        name = a[-1]
+        sys.stdout.buffer.write(b"\xff\xfe" + name.encode("utf-8"))
+        sys.stdout.buffer.flush()
+        raise SystemExit(7 if name.endswith("-db-1") else 0)
     print("LOGS " + " ".join(x for x in a[1:] if not x.startswith("-")))
     raise SystemExit(0)
 
@@ -482,6 +487,59 @@ class ParserTests(unittest.TestCase):
             compose.parse_yaml("items:\n  -\ttype: bind\n    source: ./a\n")
         self.assertEqual(ctx.exception.code, 64)
 
+    def test_plain_scalars_with_embedded_quotes_and_block_scalar_diagnostic(self) -> None:
+        doc = compose.parse_yaml(
+            "note: a '90s classic # comment\n"
+            'regex: foo["bar]\n'
+            'url: http://x:"y\n'
+            "items:\n"
+            "  - a '90s classic\n"
+            'flow_list: [a \'90s classic, "b, c"]\n'
+            'flow_map: {"a":"b # keep", d: e \'90s}\n'
+            "true: yes_key\n"
+            "false: no_key\n"
+            "null: empty_key\n"
+            "fmap: {true: 1, null: 2}\n"
+        )
+        self.assertEqual(doc["note"], "a '90s classic")
+        self.assertEqual(doc["regex"], 'foo["bar]')
+        self.assertEqual(doc["url"], 'http://x:"y')
+        self.assertEqual(doc["items"], ["a '90s classic"])
+        self.assertEqual(doc["flow_list"], ["a '90s classic", "b, c"])
+        self.assertEqual(doc["flow_map"], {"a": "b # keep", "d": "e '90s"})
+        self.assertEqual(doc["true"], "yes_key")
+        self.assertEqual(doc["false"], "no_key")
+        self.assertEqual(doc[""], "empty_key")
+        self.assertEqual(doc["fmap"], {"true": 1, "": 2})
+
+        # Multiline block scalar containing unmatched quotes must report block
+        # scalar error rather than a misleading unterminated quote error.
+        with self.assertRaises(compose.ShimError) as ctx:
+            compose.parse_yaml(
+                'services:\n  app:\n    command: >\n      echo "unterminated\n      don\'t fail\n'
+            )
+        self.assertEqual(ctx.exception.code, 64)
+        self.assertIn("block scalars", str(ctx.exception))
+
+    def test_utf16_surrogate_escapes_rejected(self) -> None:
+        for snippet in ('a: "\\uD800"\n', 'a: "\\uDFFF"\n', 'a: "\\U0000D83D"\n'):
+            with self.subTest(snippet=snippet):
+                with self.assertRaises(compose.ShimError) as ctx:
+                    compose.parse_yaml(snippet)
+                self.assertEqual(ctx.exception.code, 64)
+
+    def test_nested_inline_block_sequences(self) -> None:
+        doc = compose.parse_yaml(
+            "matrix:\n"
+            "  - - a\n"
+            "    - b\n"
+            "  - - c\n"
+            "deep:\n"
+            "  - - - x\n"
+        )
+        self.assertEqual(doc["matrix"], [["a", "b"], ["c"]])
+        self.assertEqual(doc["deep"], [[["x"]]])
+
 
 class InterpolationTests(unittest.TestCase):
     def test_default_value(self) -> None:
@@ -647,12 +705,23 @@ class TranslationTests(unittest.TestCase):
             "127.0.0.1:8080:80/udp",
         )
         self.assertEqual(compose._compose_port_to_publish({"target": 6379}), "0.0.0.0:6379:6379")
+        self.assertEqual(
+            compose._compose_port_to_publish({"target": 80, "published": 8080, "host_ip": "::1"}),
+            "[::1]:8080:80",
+        )
+        self.assertEqual(
+            compose._compose_port_to_publish({"target": 80, "published": 8080, "host_ip": "[::1]"}),
+            "[::1]:8080:80",
+        )
         for bad in (
             ":80",
             "127.0.0.1::80",
             "8000-8005:8000-8005",
             {"target": 80, "published": ""},
             {"target": 80, "mode": "ingress"},
+            {"target": 80, "host_ip": "[::1"},
+            {"target": 80, "host_ip": "::1]"},
+            {"target": 80, "host_ip": "[]"},
             {"published": 80},
             {"target": 80, "unknown": 1},
         ):
@@ -660,6 +729,47 @@ class TranslationTests(unittest.TestCase):
                 with self.assertRaises(compose.ShimError) as ctx:
                     compose._compose_port_to_publish(bad)
                 self.assertEqual(ctx.exception.code, 64)
+
+    def test_command_list_invalid_shell_syntax_raises_64(self) -> None:
+        with self.assertRaises(compose.ShimError) as ctx:
+            compose._command_list('echo "unterminated')
+        self.assertEqual(ctx.exception.code, 64)
+
+    def test_bind_mount_with_colon_in_path_is_not_corrupted(self) -> None:
+        proj = compose.Project("p", {"services": {}}, "/tmp/dir:with:colons")
+        args_short, vol_key = compose._classify_and_translate_volume(
+            "./cfg:/etc/cfg:ro", proj, set(), service_name="web", provision=False
+        )
+        self.assertIsNone(vol_key)
+        self.assertEqual(
+            args_short,
+            ["--mount", "type=bind,source=/tmp/dir:with:colons/cfg,target=/etc/cfg,readonly"],
+        )
+        args_long, _ = compose._classify_and_translate_volume(
+            {"type": "bind", "source": "./a:b", "target": "/etc/ab", "read_only": True},
+            proj,
+            set(),
+            service_name="web",
+            provision=False,
+        )
+        self.assertEqual(
+            args_long,
+            ["--mount", "type=bind,source=/tmp/dir:with:colons/a:b,target=/etc/ab,readonly"],
+        )
+        with self.assertRaises(compose.ShimError) as ctx:
+            compose._classify_and_translate_volume(
+                "./cfg:/etc/cfg:ro,rw", proj, set(), service_name="web", provision=False
+            )
+        self.assertEqual(ctx.exception.code, 64)
+        with self.assertRaises(compose.ShimError) as ctx:
+            compose._classify_and_translate_volume(
+                {"type": "bind", "source": "./a,b", "target": "/etc/ab"},
+                proj,
+                set(),
+                service_name="web",
+                provision=False,
+            )
+        self.assertEqual(ctx.exception.code, 64)
 
     def test_ulimits_mapping_and_list(self) -> None:
         self.assertEqual(
@@ -1977,6 +2087,206 @@ class ComposeE2ETests(unittest.TestCase):
         if proc.stderr is not None:
             proc.stderr.close()
         self.assertEqual(rc, 130)
+
+    def test_stream_logs_sigterm_binary_newline_and_exit_code(self) -> None:
+        import signal
+        import time
+
+        self.write_compose(
+            """
+            services:
+              web:
+                image: nginx:latest
+              db:
+                image: postgres:16
+            """
+        )
+        self.assertEqual(self.docker("compose", "up", "-d").returncode, 0)
+
+        # SIGTERM terminates children cleanly and exits 143.
+        stream_env = {**self.env, "FAKE_LOGS_STREAM": "1"}
+        proc = subprocess.Popen(
+            [sys.executable, str(DOCKER), "compose", "logs", "-f"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=stream_env,
+            cwd=str(self.project),
+        )
+        assert proc.stdout is not None
+        line = proc.stdout.readline()
+        self.assertIn("| line from demo-", line)
+        time.sleep(0.1)
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5)
+        proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        self.assertEqual(rc, 143)
+
+        # Non-UTF-8 bytes + missing trailing newline + non-zero child exit code.
+        bin_env = {**self.env, "FAKE_LOGS_BINARY_FAIL": "1"}
+        res = subprocess.run(
+            [sys.executable, str(DOCKER), "compose", "logs", "-f"],
+            capture_output=True,
+            text=True,
+            env=bin_env,
+            cwd=str(self.project),
+            check=False,
+        )
+        self.assertEqual(res.returncode, 7)
+        lines = res.stdout.splitlines()
+        self.assertEqual(len(lines), 2)
+        self.assertTrue(any("demo-web-1" in l for l in lines))
+        self.assertTrue(any("demo-db-1" in l for l in lines))
+
+    def test_stream_logs_broken_pipe_returns_141(self) -> None:
+        import io
+        from unittest import mock
+
+        self.write_compose(
+            """
+            services:
+              web:
+                image: nginx:latest
+              db:
+                image: postgres:16
+            """
+        )
+        self.assertEqual(self.docker("compose", "up", "-d").returncode, 0)
+
+        class _BrokenStdout(io.StringIO):
+            def write(self, s: str) -> int:
+                raise BrokenPipeError("broken pipe")
+
+        prev_bin = os.environ.get("CONTAINER_DOCKER_SHIM_CONTAINER")
+        prev_stream = os.environ.get("FAKE_LOGS_STREAM")
+        prev_state = os.environ.get("FAKE_CONTAINER_STATE")
+        os.environ["CONTAINER_DOCKER_SHIM_CONTAINER"] = str(self.fake)
+        os.environ["FAKE_LOGS_STREAM"] = "1"
+        os.environ["FAKE_CONTAINER_STATE"] = str(self.state)
+        try:
+            with mock.patch.object(sys, "stdout", _BrokenStdout()):
+                rc = compose._stream_logs(
+                    None,
+                    [compose._Stub("web", "demo-web-1"), compose._Stub("db", "demo-db-1")],
+                    follow=True,
+                )
+        finally:
+            for key, val in (
+                ("CONTAINER_DOCKER_SHIM_CONTAINER", prev_bin),
+                ("FAKE_LOGS_STREAM", prev_stream),
+                ("FAKE_CONTAINER_STATE", prev_state),
+            ):
+                if val is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = val
+        self.assertEqual(rc, 141)
+
+    def test_down_skips_external_resources_even_when_project_labeled(self) -> None:
+        # Pre-create an external network and volume that happen to carry the
+        # project label; `down -v` with definition must still skip them.
+        subprocess.run(
+            [
+                str(self.fake), "network", "create",
+                "--label", "com.docker.compose.project=demo",
+                "shared_labeled_net",
+            ],
+            env=self.env, check=True, capture_output=True,
+        )
+        subprocess.run(
+            [
+                str(self.fake), "volume", "create",
+                "--label", "com.docker.compose.project=demo",
+                "shared_labeled_vol",
+            ],
+            env=self.env, check=True, capture_output=True,
+        )
+        self.write_compose(
+            """
+            services:
+              app:
+                image: nginx:latest
+                networks: [extnet]
+                volumes:
+                  - extvol:/data
+            networks:
+              extnet:
+                external: true
+                name: shared_labeled_net
+            volumes:
+              extvol:
+                external: true
+                name: shared_labeled_vol
+            """
+        )
+        self.assertEqual(self.docker("compose", "up", "-d").returncode, 0)
+        down = self.docker("compose", "down", "-v")
+        self.assertEqual(down.returncode, 0, down.stderr)
+        state = self.load_state()
+        self.assertIn("shared_labeled_net", state["networks"])
+        self.assertIn("shared_labeled_vol", state["volumes"])
+
+    def test_up_preflight_invalid_command_conflict_flags_and_reverse_recreate(self) -> None:
+        self.write_compose(
+            """
+            services:
+              web:
+                image: nginx:latest
+                depends_on: [db]
+                x-shim-boot-hosts: null
+                pull_policy: always
+                links: [db]
+                group_add: [wheel]
+                ipc: host
+                pid: host
+                oom_score_adj: -500
+                cpu_shares: 512
+                runtime: runc
+              db:
+                image: postgres:16
+            """
+        )
+        up = self.docker("compose", "up", "-d")
+        self.assertEqual(up.returncode, 0, up.stderr)
+        self.assertIn("'pull_policy' ignored", up.stderr)
+        self.assertIn("'runtime' ignored", up.stderr)
+        # x-shim-boot-hosts: null preserves default True -> boot wrapper active
+        self.assertEqual(self.load_state()["containers"]["demo-web-1"]["entrypoint"], "/bin/sh")
+
+        # Conflicting --build --no-build fails exit 64.
+        conflict = self.docker("compose", "up", "-d", "--build", "--no-build")
+        self.assertEqual(conflict.returncode, 64)
+
+        # Recreating removes existing containers in reverse dependency order (web before db).
+        self.clear_action_log()
+        reup = self.docker("compose", "up", "-d")
+        self.assertEqual(reup.returncode, 0, reup.stderr)
+        removed = [
+            action[1]
+            for action in self.load_state()["action_log"]
+            if action[0] == "rm"
+        ]
+        self.assertEqual(removed, ["demo-web-1", "demo-db-1"])
+
+        # Unterminated shell quote in command fails exit 64 BEFORE removing running containers.
+        self.write_compose(
+            """
+            services:
+              web:
+                image: nginx:latest
+                command: 'echo "unterminated'
+              db:
+                image: postgres:16
+            """
+        )
+        bad_cmd = self.docker("compose", "up", "-d")
+        self.assertEqual(bad_cmd.returncode, 64)
+        self.assertEqual(
+            set(self.load_state()["containers"]),
+            {"demo-web-1", "demo-db-1"},
+        )
 
 
 if __name__ == "__main__":
