@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import platform
 
 import test_cli
 
@@ -36,7 +37,12 @@ class ImagePresentationTests(test_cli.ShimCLITestCase):
         )
         self.assertEqual(obj["Created"], "2026-01-02T03:04:05Z")
         self.assertEqual(obj["Size"], 12345678)
-        self.assertEqual(obj["Architecture"], "arm64")
+        expected_arch = (
+            "arm64"
+            if platform.machine().lower() in ("arm64", "aarch64")
+            else "amd64"
+        )
+        self.assertEqual(obj["Architecture"], expected_arch)
         self.assertEqual(obj["Os"], "linux")
         self.assertEqual(obj["Config"]["Entrypoint"], ["docker-entrypoint.sh"])
         self.assertEqual(obj["Config"]["Cmd"], ["serve"])
