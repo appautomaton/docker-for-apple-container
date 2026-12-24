@@ -1,80 +1,54 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 import datetime
 import json
 import os
-import platform as host_platform
 import re
-import shutil
 import subprocess
 import sys
 import uuid
 from typing import Any
 
-
-DOCKER_ZERO_TIME = "0001-01-01T00:00:00Z"
-SUPPORTED_CONTAINER_VERSION = "1.8.0"
-
-
-class ShimError(Exception):
-    def __init__(self, message: str, code: int = 1):
-        super().__init__(message)
-        self.code = code
-
-
-def _container_bin() -> str:
-    override = os.environ.get("CONTAINER_DOCKER_SHIM_CONTAINER")
-    if override:
-        return override
-    return shutil.which("container") or "container"
-
-
-def _debug(message: str) -> None:
-    if os.environ.get("CONTAINER_DOCKER_SHIM_DEBUG"):
-        print(f"docker-for-apple-container debug: {message}", file=sys.stderr)
-
-
-def _run_container_capture(args: list[str], *, input_text: str | None = None) -> subprocess.CompletedProcess[str]:
-    cmd = [_container_bin(), *args]
-    _debug("container capture: " + json.dumps(cmd))
-    try:
-        return subprocess.run(
-            cmd,
-            input=input_text,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-    except FileNotFoundError:
-        raise ShimError(f"Apple container CLI not found: {_container_bin()}")
-
-
-def _run_container_passthrough(args: list[str]) -> int:
-    cmd = [_container_bin(), *args]
-    _debug("container passthrough: " + json.dumps(cmd))
-    try:
-        result = subprocess.run(
-            cmd,
-            stdin=sys.stdin,
-            stdout=sys.stdout,
-            stderr=sys.stderr,
-            check=False,
-        )
-    except FileNotFoundError:
-        raise ShimError(f"Apple container CLI not found: {_container_bin()}")
-    return result.returncode
-
-
-def _print_completed(result: subprocess.CompletedProcess[str]) -> None:
-    if result.stdout:
-        sys.stdout.write(result.stdout)
-    if result.stderr:
-        sys.stderr.write(result.stderr)
-
-
-def _die(message: str, code: int = 1) -> int:
-    print(f"docker-for-apple-container: {message}", file=sys.stderr)
-    return code
+from ._runtime import (
+    DOCKER_ZERO_TIME as DOCKER_ZERO_TIME,
+    SUPPORTED_CONTAINER_VERSION as SUPPORTED_CONTAINER_VERSION,
+    ShimError as ShimError,
+    _consume_value as _consume_value,
+    _container_bin as _container_bin,
+    _debug as _debug,
+    _deep_get as _deep_get,
+    _die as _die,
+    _docker_state as _docker_state,
+    _host_image_platform as _host_image_platform,
+    _inspect_container_item as _inspect_container_item,
+    _is_host_path as _is_host_path,
+    _labels_from_item as _labels_from_item,
+    _load_container_rows as _load_container_rows,
+    _normalize_cpus as _normalize_cpus,
+    _normalize_list_item as _normalize_list_item,
+    _normalize_memory as _normalize_memory,
+    _normalize_mounts as _normalize_mounts,
+    _normalize_published_ports as _normalize_published_ports,
+    _normalize_resources as _normalize_resources,
+    _normalize_returncode as _normalize_returncode,
+    _parse_bool_flag as _parse_bool_flag,
+    _platform_tuple as _platform_tuple,
+    _print_completed as _print_completed,
+    _require_image_dict as _require_image_dict,
+    _require_image_size as _require_image_size,
+    _run_container_capture as _run_container_capture,
+    _run_container_passthrough as _run_container_passthrough,
+    _select_image_variant as _select_image_variant,
+    _split_long as _split_long,
+    _split_short_cluster as _split_short_cluster,
+    _take_value as _take_value,
+    _tmpfs_path as _tmpfs_path,
+    _translate_volume as _translate_volume,
+    _validate_image_configuration as _validate_image_configuration,
+    _validate_mount_spec as _validate_mount_spec,
+    _without_cidr as _without_cidr,
+)
 
 
 def _unsupported(command: str) -> int:
@@ -86,430 +60,149 @@ def _unsupported(command: str) -> int:
     )
 
 
-def _take_value(argv: list[str], index: int, opt: str) -> tuple[str, int]:
-    arg = argv[index]
-    if arg.startswith("--") and "=" in arg:
-        return arg.split("=", 1)[1], index + 1
-    if len(arg) > 2 and arg[0] == "-" and not arg.startswith("--") and arg[:2] in ("-e", "-v", "-w", "-u", "-m", "-p", "-f", "-t", "-c", "-o"):
-        return arg[2:], index + 1
-    if index + 1 >= len(argv):
-        raise ShimError(f"{opt} requires a value", 64)
-    return argv[index + 1], index + 2
-
-
-def _consume_value(
-    argv: list[str], index: int, opt: str, inline_value: str | None
-) -> tuple[str, int]:
-    if inline_value is not None:
-        return inline_value, index + 1
-    return _take_value(argv, index, opt)
-
-
-def _parse_bool_flag(opt: str, inline_value: str | None) -> bool:
-    if inline_value is None:
-        return True
-    lowered = inline_value.lower()
-    if lowered in ("1", "t", "true"):
-        return True
-    if lowered in ("0", "f", "false"):
-        return False
-    raise ShimError(f"invalid boolean value for {opt}: {inline_value}", 64)
-
-
-def _split_long(arg: str) -> tuple[str, str | None]:
-    if arg.startswith("--") and "=" in arg:
-        key, value = arg.split("=", 1)
-        return key, value
-    return arg, None
-
-
-def _normalize_memory(value: str) -> str:
-    if value and value[-1:] in ("k", "m", "g", "t", "p"):
-        return value[:-1] + value[-1].upper()
-    return value
-
-
-def _normalize_cpus(value: str) -> str:
-    try:
-        parsed = float(value)
-    except ValueError:
-        return value
-    if parsed.is_integer():
-        return str(int(parsed))
-    return value
-
-
-def _translate_volume(value: str) -> list[str]:
-    parts = value.split(":")
-    if len(parts) < 2:
-        raise ShimError(f"unsupported volume syntax: {value}", 64)
-    source = parts[0]
-    target = parts[1]
-    mode = ":".join(parts[2:]) if len(parts) > 2 else ""
-    mount = f"type=bind,source={source},target={target}"
-    if "ro" in {item.strip() for item in mode.replace(",", ":").split(":") if item.strip()}:
-        mount += ",readonly"
-    return ["--mount", mount]
-
-
-def _tmpfs_path(value: str) -> str:
-    if ":" not in value:
-        return value
-    path, options = value.split(":", 1)
-    _debug(f"discarding Docker tmpfs options for {path}: {options}")
-    return path
-
-
 def _is_go_template(value: str) -> bool:
     """Docker --format takes Go templates; Apple container takes an enum."""
     return "{{" in (value or "")
 
 
-def _labels_from_item(item: dict[str, Any]) -> dict[str, str]:
-    raw = _deep_get(item, "configuration", "labels") or {}
-    return {str(k): str(v) for k, v in raw.items()}
+@dataclass
+class _CompiledPsFilters:
+    labels: list[tuple[str, str | None]]
+    ids: list[str]
+    names: list[re.Pattern[str]]
+    statuses: list[str]
+    ancestors: list[str]
+    networks: list[str]
+    volumes: list[str]
 
 
-def _deep_get(item: Any, *path: str) -> Any:
-    cur = item
-    for part in path:
-        if not isinstance(cur, dict) or part not in cur:
-            return None
-        cur = cur[part]
-    return cur
+def _compile_ps_filters(filters: list[str]) -> _CompiledPsFilters:
+    labels: list[tuple[str, str | None]] = []
+    ids: list[str] = []
+    names: list[re.Pattern[str]] = []
+    statuses: list[str] = []
+    ancestors: list[str] = []
+    networks: list[str] = []
+    volumes: list[str] = []
 
-
-def _docker_state(value: Any) -> str:
-    raw = str(value or "").strip().lower()
-    if raw in ("running", "created", "paused", "restarting", "dead"):
-        return raw
-    if raw in ("stopped", "exited", "terminated"):
-        return "exited"
-    if not raw:
-        return "unknown"
-    return raw
-
-
-def _without_cidr(value: Any) -> str:
-    return str(value or "").split("/", 1)[0]
-
-
-def _normalize_networks(item: dict[str, Any]) -> list[dict[str, str]]:
-    raw = _deep_get(item, "status", "networks") or []
-    if not isinstance(raw, list):
-        return []
-
-    networks: list[dict[str, str]] = []
-    for attachment in raw:
-        if not isinstance(attachment, dict):
-            continue
-        name = str(attachment.get("network") or "")
-        if not name:
-            continue
-        networks.append(
-            {
-                "name": name,
-                "ipv4": _without_cidr(attachment.get("ipv4Address")),
-                "gateway": str(attachment.get("ipv4Gateway") or ""),
-                "ipv6": _without_cidr(attachment.get("ipv6Address")),
-                "mac": str(attachment.get("macAddress") or ""),
-            }
-        )
-    return networks
-
-
-def _normalize_process(item: dict[str, Any]) -> dict[str, Any]:
-    process = _deep_get(item, "configuration", "initProcess") or {}
-    if not isinstance(process, dict):
-        process = {}
-    user = process.get("user") or {}
-    rendered_user = ""
-    if isinstance(user, dict):
-        user_id = user.get("id") or {}
-        raw = user.get("raw") or {}
-        if isinstance(user_id, dict) and (
-            "uid" in user_id or "gid" in user_id
-        ):
-            rendered_user = f"{user_id.get('uid', 0)}:{user_id.get('gid', 0)}"
-        elif isinstance(raw, dict):
-            rendered_user = str(raw.get("userString") or "")
-    arguments = process.get("arguments") or []
-    environment = process.get("environment") or []
-    return {
-        "path": str(process.get("executable") or ""),
-        "args": [str(value) for value in arguments]
-        if isinstance(arguments, list)
-        else [],
-        "env": [str(value) for value in environment]
-        if isinstance(environment, list)
-        else [],
-        "working_dir": str(process.get("workingDirectory") or ""),
-        "tty": bool(process.get("terminal")),
-        "user": rendered_user,
-    }
-
-
-def _mount_type(raw: Any) -> tuple[str, str]:
-    if not isinstance(raw, dict) or not raw:
-        return "bind", ""
-    name = next(iter(raw))
-    payload = raw.get(name) or {}
-    if name == "volume":
-        volume_name = payload.get("name") if isinstance(payload, dict) else ""
-        return "volume", str(volume_name or "")
-    if name == "tmpfs":
-        return "tmpfs", ""
-    return "bind", ""
-
-
-def _normalize_mounts(item: dict[str, Any]) -> list[dict[str, Any]]:
-    mounts = _deep_get(item, "configuration", "mounts") or []
-    if not isinstance(mounts, list):
-        return []
-    normalized: list[dict[str, Any]] = []
-    for mount in mounts:
-        if not isinstance(mount, dict):
-            continue
-        options = mount.get("options") or []
-        if not isinstance(options, list):
-            options = []
-        mount_type, name = _mount_type(mount.get("type"))
-        normalized.append(
-            {
-                "Type": mount_type,
-                "Name": name,
-                "Source": str(mount.get("source") or ""),
-                "Destination": str(mount.get("destination") or ""),
-                "Driver": "local" if mount_type == "volume" else "",
-                "Mode": ",".join(str(option) for option in options),
-                "RW": "ro" not in options,
-                "Propagation": "",
-            }
-        )
-    return normalized
-
-
-def _normalize_published_ports(item: dict[str, Any]) -> dict[str, list[dict[str, str]]]:
-    ports = _deep_get(item, "configuration", "publishedPorts") or []
-    if not isinstance(ports, list):
-        return {}
-    normalized: dict[str, list[dict[str, str]]] = {}
-    for port in ports:
-        if not isinstance(port, dict):
-            continue
-        raw_host_port = port.get("hostPort")
-        raw_container_port = port.get("containerPort")
-        if raw_host_port is None or raw_container_port is None:
-            continue
-        try:
-            host_port = int(raw_host_port)
-            container_port = int(raw_container_port)
-            count = int(port.get("count") or 1)
-        except (TypeError, ValueError):
-            continue
-        protocol = str(port.get("proto") or "tcp").lower()
-        host_ip = str(port.get("hostAddress") or "0.0.0.0")
-        for offset in range(max(0, count)):
-            key = f"{container_port + offset}/{protocol}"
-            normalized.setdefault(key, []).append(
-                {
-                    "HostIp": host_ip,
-                    "HostPort": str(host_port + offset),
-                }
-            )
-    return normalized
-
-
-def _normalize_resources(item: dict[str, Any]) -> dict[str, int]:
-    resources = _deep_get(item, "configuration", "resources") or {}
-    if not isinstance(resources, dict):
-        resources = {}
-    try:
-        cpus = int(resources.get("cpus") or 0)
-    except (TypeError, ValueError):
-        cpus = 0
-    try:
-        memory = int(resources.get("memoryInBytes") or 0)
-    except (TypeError, ValueError):
-        memory = 0
-    return {"cpus": cpus, "memory": memory}
-
-
-def _normalize_list_item(item: dict[str, Any]) -> dict[str, Any]:
-    """Translate the supported runtime's container JSON without schema guessing."""
-    item_id = item.get("id")
-    image = _deep_get(item, "configuration", "image", "reference")
-    raw_state = _deep_get(item, "status", "state")
-    if not (
-        isinstance(item_id, str) and item_id
-        and isinstance(image, str) and image
-        and isinstance(raw_state, str) and raw_state
-        and isinstance(_deep_get(item, "configuration", "labels"), dict)
-    ):
-        raise ShimError(
-            f"unexpected container JSON; expected Apple container {SUPPORTED_CONTAINER_VERSION} "
-            "id, configuration.image.reference, configuration.labels, and status.state"
-        )
-    name = item_id
-
-    labels = _labels_from_item(item)
-
-    docker_state = _docker_state(raw_state)
-    created_at = str(
-        _deep_get(item, "configuration", "creationDate")
-        or DOCKER_ZERO_TIME
-    )
-    started_at = str(
-        _deep_get(item, "status", "startedDate")
-        or DOCKER_ZERO_TIME
-    )
-    # Apple does not expose a stop timestamp. Preserve the existing Docker
-    # presentation's last-known-time approximation for exited containers.
-    if docker_state == "exited":
-        finished_at = str(
-            (started_at if started_at != DOCKER_ZERO_TIME else None)
-            or (created_at if created_at != DOCKER_ZERO_TIME else None)
-            or DOCKER_ZERO_TIME
-        )
-    else:
-        finished_at = DOCKER_ZERO_TIME
-    configuration = item["configuration"]
-    process = _normalize_process(item)
-    resources = _normalize_resources(item)
-    mounts = _normalize_mounts(item)
-    networks = _normalize_networks(item)
-    ports = _normalize_published_ports(item)
-    dns = configuration.get("dns") or {}
-    if not isinstance(dns, dict):
-        dns = {}
-
-    return {
-        "id": str(item_id or name),
-        "apple_id": str(item_id or name),
-        "name": str(name or item_id),
-        "image": image,
-        "image_id": str(
-            _deep_get(item, "configuration", "image", "descriptor", "digest")
-            or ""
-        ),
-        "state": docker_state,
-        "labels": labels,
-        "created_at": created_at,
-        "started_at": started_at,
-        "finished_at": finished_at,
-        "networks": networks,
-        "ports": ports,
-        "mounts": mounts,
-        "path": process["path"],
-        "args": process["args"],
-        "env": process["env"],
-        "working_dir": process["working_dir"],
-        "tty": process["tty"],
-        "user": process["user"],
-        "cpus": resources["cpus"],
-        "memory": resources["memory"],
-        "read_only": bool(configuration.get("readOnly")),
-        "shm_size": int(configuration.get("shmSize") or 0),
-        "init": bool(configuration.get("useInit")),
-        "cap_add": [str(value) for value in configuration.get("capAdd") or []],
-        "cap_drop": [str(value) for value in configuration.get("capDrop") or []],
-        "dns": [str(value) for value in dns.get("nameservers") or []],
-        "dns_search": [str(value) for value in dns.get("searchDomains") or []],
-        "dns_options": [str(value) for value in dns.get("options") or []],
-        "platform": configuration.get("platform") or {},
-    }
-
-
-def _inspect_container_item(ident: str) -> dict[str, Any] | None:
-    result = _run_container_capture(["inspect", ident])
-    if result.returncode != 0:
-        return None
-    try:
-        data = json.loads(result.stdout or "[]")
-    except ValueError:
-        return None
-    item = data[0] if isinstance(data, list) and len(data) == 1 else None
-    return item if isinstance(item, dict) else None
-
-
-def _load_container_rows(all_containers: bool) -> tuple[int, list[dict[str, Any]], str]:
-    args = ["list"]
-    if all_containers:
-        args.append("--all")
-    args.extend(["--format", "json"])
-    result = _run_container_capture(args)
-    if result.returncode != 0:
-        return result.returncode, [], result.stderr or result.stdout
-    try:
-        data = json.loads(result.stdout or "[]")
-    except ValueError as exc:
-        return 1, [], f"could not parse container list JSON: {exc}"
-    if not isinstance(data, list):
-        return 1, [], f"expected Apple container {SUPPORTED_CONTAINER_VERSION} list JSON array"
-
-    rows: list[dict[str, Any]] = []
-    for item in data:
-        if not isinstance(item, dict):
-            return 1, [], "expected a container object in list JSON"
-        row = _normalize_list_item(item)
-        rows.append(row)
-    return 0, rows, ""
-
-
-def _matches_filter(row: dict[str, Any], filters: list[str]) -> bool:
-    labels: dict[str, str] = row.get("labels") or {}
     for filt in filters:
-        if filt.startswith("label="):
-            expected = filt[len("label="):]
-            if "=" in expected:
-                key, value = expected.split("=", 1)
-                if labels.get(key) != value:
-                    return False
-            elif expected not in labels:
-                return False
-        elif filt.startswith("status="):
-            wanted = filt[len("status="):].strip().lower()
+        if "=" not in filt:
+            raise ShimError(f"unsupported docker ps filter: {filt}", 64)
+        key, value = filt.split("=", 1)
+        if key == "label":
+            if "=" in value:
+                lk, lv = value.split("=", 1)
+                labels.append((lk, lv))
+            else:
+                labels.append((value, None))
+        elif key == "id":
+            ids.append(value)
+        elif key == "name":
+            try:
+                names.append(re.compile(value))
+            except re.error as exc:
+                raise ShimError(
+                    f"invalid docker ps name filter regex {value!r}: {exc}", 64
+                )
+        elif key == "status":
+            wanted = value.strip().lower()
             if wanted == "stopped":
                 wanted = "exited"
-            if row.get("state") != wanted:
-                return False
-        elif filt.startswith("name="):
-            wanted = filt[len("name="):]
-            if wanted not in row.get("name", ""):
-                return False
-        elif filt.startswith("id="):
-            wanted = filt[len("id="):]
-            if not row.get("id", "").startswith(wanted):
-                return False
-        elif filt.startswith("ancestor="):
-            wanted = filt[len("ancestor="):]
-            image = row.get("image", "")
-            image_id = row.get("image_id", "")
-            repository, _tag = _split_image_reference(image) if image else ("", "")
-            if wanted not in (image, repository) and not image_id.startswith(wanted):
-                return False
-        elif filt.startswith("network="):
-            wanted = filt[len("network="):]
-            if not any(
-                attachment.get("name") == wanted
-                or attachment.get("name", "").startswith(wanted)
-                for attachment in row.get("networks") or []
-            ):
-                return False
-        elif filt.startswith("volume="):
-            wanted = filt[len("volume="):]
-            if not any(
-                wanted
-                in (
-                    mount.get("Name", ""),
-                    mount.get("Source", ""),
-                    mount.get("Destination", ""),
-                )
-                for mount in row.get("mounts") or []
-            ):
-                return False
+            statuses.append(wanted)
+        elif key == "ancestor":
+            ancestors.append(value)
+        elif key == "network":
+            networks.append(value)
+        elif key == "volume":
+            volumes.append(value)
         else:
+            raise ShimError(f"unsupported docker ps filter: {filt}", 64)
+
+    return _CompiledPsFilters(
+        labels=labels,
+        ids=ids,
+        names=names,
+        statuses=statuses,
+        ancestors=ancestors,
+        networks=networks,
+        volumes=volumes,
+    )
+
+
+def _matches_filter(
+    row: dict[str, Any], compiled: _CompiledPsFilters
+) -> bool:
+    labels: dict[str, str] = row.get("labels") or {}
+    for key, expected in compiled.labels:
+        if expected is None:
+            if key not in labels:
+                return False
+        elif labels.get(key) != expected:
             return False
+
+    if compiled.statuses and row.get("state") not in compiled.statuses:
+        return False
+
+    if compiled.names:
+        name = row.get("name", "")
+        if not any(
+            pattern.search(name) is not None
+            or pattern.search("/" + name) is not None
+            for pattern in compiled.names
+        ):
+            return False
+
+    if compiled.ids:
+        row_id = row.get("id", "")
+        if not any(row_id.startswith(wanted) for wanted in compiled.ids):
+            return False
+
+    if compiled.ancestors:
+        image = row.get("image", "")
+        image_id = row.get("image_id", "")
+        short_image_id = image_id.removeprefix("sha256:")
+        repository, tag = _split_image_reference(image) if image else ("", "")
+        candidates = (
+            {image, repository, f"{repository}:{tag}"} if image else set()
+        )
+        if not any(
+            wanted in candidates
+            or (
+                bool(wanted)
+                and bool(image_id)
+                and (
+                    image_id.startswith(wanted)
+                    or short_image_id.startswith(wanted)
+                )
+            )
+            for wanted in compiled.ancestors
+        ):
+            return False
+
+    if compiled.networks:
+        attachments = row.get("networks") or []
+        if not any(
+            attachment.get("name") == wanted
+            or attachment.get("name", "").startswith(wanted)
+            for wanted in compiled.networks
+            for attachment in attachments
+        ):
+            return False
+
+    if compiled.volumes:
+        mounts = row.get("mounts") or []
+        if not any(
+            wanted
+            in (
+                mount.get("Name", ""),
+                mount.get("Source", ""),
+                mount.get("Destination", ""),
+            )
+            for wanted in compiled.volumes
+            for mount in mounts
+        ):
+            return False
+
     return True
 
 
@@ -623,84 +316,119 @@ def _human_size(value: Any) -> str:
     return f"{rendered}{unit}"
 
 
-def _platform_tuple(value: str) -> tuple[str, str, str]:
-    parts = value.split("/")
-    if len(parts) not in (2, 3) or not all(parts):
+def _require_image_optional_str(value: Any, field: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
         raise ShimError(
-            f"invalid platform {value!r}; expected os/arch[/variant]", 64
+            f"unexpected image JSON; expected Apple container "
+            f"{SUPPORTED_CONTAINER_VERSION} string for {field}"
         )
-    return parts[0], parts[1], parts[2] if len(parts) == 3 else ""
+    return value
 
 
-def _host_image_platform() -> tuple[str, str, str]:
-    machine = host_platform.machine().lower()
-    arch = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
-    return "linux", arch, ""
-
-
-def _select_image_variant(
-    item: dict[str, Any], requested_platform: str | None
-) -> dict[str, Any]:
-    variants = [
-        variant
-        for variant in item.get("variants") or []
-        if isinstance(variant, dict)
-    ]
-    if not variants:
-        return {}
-    wanted = (
-        _platform_tuple(requested_platform)
-        if requested_platform is not None
-        else _host_image_platform()
-    )
-    for variant in variants:
-        platform = variant.get("platform") or {}
-        candidate = (
-            str(platform.get("os") or ""),
-            str(platform.get("architecture") or ""),
-            str(platform.get("variant") or ""),
+def _require_image_optional_str_list(
+    value: Any, field: str
+) -> list[str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, list) or any(
+        not isinstance(item, str) for item in value
+    ):
+        raise ShimError(
+            f"unexpected image JSON; expected Apple container "
+            f"{SUPPORTED_CONTAINER_VERSION} list of strings for {field}"
         )
-        if candidate[:2] == wanted[:2] and (
-            not wanted[2] or candidate[2] == wanted[2]
-        ):
-            return variant
-    if requested_platform is not None:
-        raise ShimError(f"image has no platform matching {requested_platform}", 1)
-    return variants[0]
+    return value
+
+
+def _require_image_optional_str_dict(
+    value: Any, field: str
+) -> dict[str, str] | None:
+    if value is None:
+        return None
+    if not isinstance(value, dict) or any(
+        not isinstance(k, str) or not isinstance(v, str)
+        for k, v in value.items()
+    ):
+        raise ShimError(
+            f"unexpected image JSON; expected Apple container "
+            f"{SUPPORTED_CONTAINER_VERSION} string map for {field}"
+        )
+    return value
 
 
 def _docker_image_object(
     item: dict[str, Any], requested_platform: str | None
 ) -> dict[str, Any]:
-    configuration = item.get("configuration") or {}
-    if not isinstance(configuration, dict):
-        configuration = {}
-    descriptor = configuration.get("descriptor") or {}
-    if not isinstance(descriptor, dict):
-        descriptor = {}
+    configuration, descriptor = _validate_image_configuration(item)
     variant = _select_image_variant(item, requested_platform)
-    variant_config = variant.get("config") or {}
-    if not isinstance(variant_config, dict):
-        variant_config = {}
-    config = variant_config.get("config") or {}
-    if not isinstance(config, dict):
-        config = {}
-    rootfs = variant_config.get("rootfs") or {}
-    if not isinstance(rootfs, dict):
-        rootfs = {}
-    platform = variant.get("platform") or {}
-    if not isinstance(platform, dict):
-        platform = {}
+    variant_size = _require_image_size(variant.get("size"), "variants[].size")
+    platform = _require_image_dict(
+        variant.get("platform"), "variants[].platform", allow_none=True
+    )
+    variant_config = _require_image_dict(
+        variant.get("config"), "variants[].config", allow_none=True
+    )
+    config = _require_image_dict(
+        variant_config.get("config"),
+        "variants[].config.config",
+        allow_none=True,
+    )
+    rootfs = _require_image_dict(
+        variant_config.get("rootfs"),
+        "variants[].config.rootfs",
+        allow_none=True,
+    )
 
-    reference = str(configuration.get("name") or "")
+    variant_created = _require_image_optional_str(
+        variant_config.get("created"), "variants[].config.created"
+    )
+    variant_arch = _require_image_optional_str(
+        variant_config.get("architecture"), "variants[].config.architecture"
+    )
+    variant_os = _require_image_optional_str(
+        variant_config.get("os"), "variants[].config.os"
+    )
+    entrypoint = _require_image_optional_str_list(
+        config.get("Entrypoint"), "variants[].config.config.Entrypoint"
+    )
+    cmd = _require_image_optional_str_list(
+        config.get("Cmd"), "variants[].config.config.Cmd"
+    )
+    env = _require_image_optional_str_list(
+        config.get("Env"), "variants[].config.config.Env"
+    )
+    working_dir = _require_image_optional_str(
+        config.get("WorkingDir"), "variants[].config.config.WorkingDir"
+    )
+    user = _require_image_optional_str(
+        config.get("User"), "variants[].config.config.User"
+    )
+    labels = _require_image_optional_str_dict(
+        config.get("Labels"), "variants[].config.config.Labels"
+    )
+    rootfs_type = _require_image_optional_str(
+        rootfs.get("type"), "variants[].config.rootfs.type"
+    )
+    diff_ids = _require_image_optional_str_list(
+        rootfs.get("diff_ids"), "variants[].config.rootfs.diff_ids"
+    )
+
+    reference: str = configuration["name"]
     repository, _tag = _split_image_reference(reference) if reference else ("", "")
-    digest = str(descriptor.get("digest") or "")
+    digest: str = descriptor["digest"]
     created = str(
-        variant_config.get("created")
+        variant_created
         or configuration.get("creationDate")
         or DOCKER_ZERO_TIME
     )
-    size = int(variant.get("size") or descriptor.get("size") or 0)
+    descriptor_size = descriptor.get("size")
+    size = (
+        variant_size
+        if variant_size is not None
+        else (descriptor_size if descriptor_size is not None else 0)
+    )
     repo_tags = [reference] if reference and "@" not in reference else []
     repo_digests = [f"{repository}@{digest}"] if repository and digest else []
 
@@ -712,39 +440,34 @@ def _docker_image_object(
         "Size": size,
         "VirtualSize": size,
         "Architecture": str(
-            platform.get("architecture")
-            or variant_config.get("architecture")
-            or ""
+            platform.get("architecture") or variant_arch or ""
         ),
-        "Os": str(platform.get("os") or variant_config.get("os") or ""),
+        "Os": str(platform.get("os") or variant_os or ""),
         "Variant": str(platform.get("variant") or ""),
         "Config": {
-            "Entrypoint": config.get("Entrypoint"),
-            "Cmd": config.get("Cmd"),
-            "Env": config.get("Env"),
-            "WorkingDir": config.get("WorkingDir") or "",
-            "User": config.get("User") or "",
-            "Labels": config.get("Labels"),
+            "Entrypoint": entrypoint,
+            "Cmd": cmd,
+            "Env": env,
+            "WorkingDir": working_dir or "",
+            "User": user or "",
+            "Labels": labels,
         },
         "RootFS": {
-            "Type": rootfs.get("type") or "layers",
-            "Layers": rootfs.get("diff_ids") or [],
+            "Type": rootfs_type or "layers",
+            "Layers": diff_ids or [],
         },
     }
 
 
-def _docker_image_list_row(item: dict[str, Any], *, no_trunc: bool) -> dict[str, Any]:
-    configuration = item.get("configuration") or {}
-    if not isinstance(configuration, dict):
-        configuration = {}
-    descriptor = configuration.get("descriptor") or {}
-    if not isinstance(descriptor, dict):
-        descriptor = {}
-    reference = str(configuration.get("name") or "")
+def _docker_image_list_row(
+    item: dict[str, Any], *, no_trunc: bool
+) -> dict[str, Any]:
+    configuration, descriptor = _validate_image_configuration(item)
+    reference: str = configuration["name"]
     repository, tag = (
         _split_image_reference(reference) if reference else ("<none>", "<none>")
     )
-    digest = str(descriptor.get("digest") or "")
+    digest: str = descriptor["digest"]
     image_id = digest if no_trunc else digest.removeprefix("sha256:")[:12]
     created = str(configuration.get("creationDate") or DOCKER_ZERO_TIME)
     size = int(descriptor.get("size") or 0)
@@ -1066,9 +789,14 @@ def cmd_image_list(argv: list[str]) -> int:
     quiet = False
     no_trunc = False
     show_digests = False
+    tokens = list(argv)
     i = 0
-    while i < len(argv):
-        raw = argv[i]
+    while i < len(tokens):
+        raw = tokens[i]
+        expanded = _split_short_cluster(raw, bool_flags="q")
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
+            continue
         arg, value = _split_long(raw)
         if arg in ("-q", "--quiet"):
             quiet = _parse_bool_flag(arg, value)
@@ -1077,7 +805,7 @@ def cmd_image_list(argv: list[str]) -> int:
         elif arg == "--digests":
             show_digests = _parse_bool_flag(arg, value)
         elif arg == "--format":
-            fmt, i = _consume_value(argv, i, "--format", value)
+            fmt, i = _consume_value(tokens, i, "--format", value)
             continue
         elif raw.startswith("-"):
             return _die(f"unsupported image list option: {raw}", 64)
@@ -1086,7 +814,7 @@ def cmd_image_list(argv: list[str]) -> int:
         i += 1
 
     template = None
-    if fmt is not None and fmt != "json":
+    if not quiet and fmt is not None and fmt != "json":
         if fmt.startswith("table"):
             return _die("image list table templates are not supported", 64)
         template = _compile_template(fmt, subject="image list")
@@ -1144,9 +872,15 @@ def cmd_ps(argv: list[str]) -> int:
     filters: list[str] = []
     fmt: str | None = None
 
+    tokens = list(argv)
     i = 0
-    while i < len(argv):
-        arg, value = _split_long(argv[i])
+    while i < len(tokens):
+        current = tokens[i]
+        expanded = _split_short_cluster(current, bool_flags="aq", value_flags="f")
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
+            continue
+        arg, value = _split_long(current)
         if arg in ("-a", "--all"):
             all_containers = _parse_bool_flag(arg, value)
         elif arg in ("-q", "--quiet"):
@@ -1154,23 +888,19 @@ def cmd_ps(argv: list[str]) -> int:
         elif arg == "--no-trunc":
             _parse_bool_flag(arg, value)
         elif arg in ("--filter", "-f"):
-            filt_value, i = _consume_value(argv, i, arg, value)
+            filt_value, i = _consume_value(tokens, i, arg, value)
             filters.append(filt_value)
             continue
         elif arg == "--format":
-            fmt, i = _consume_value(argv, i, arg, value)
+            fmt, i = _consume_value(tokens, i, arg, value)
             continue
         else:
-            return _die(f"unsupported ps option: {argv[i]}", 64)
+            return _die(f"unsupported ps option: {current}", 64)
         i += 1
 
-    allowed_filters = {"id", "name", "label", "status", "ancestor", "network", "volume"}
-    for filt in filters:
-        key = filt.split("=", 1)[0]
-        if "=" not in filt or key not in allowed_filters:
-            return _die(f"unsupported docker ps filter: {filt}", 64)
+    compiled_filters = _compile_ps_filters(filters)
     template = None
-    if fmt is not None and fmt != "json":
+    if not quiet and fmt is not None and fmt != "json":
         if fmt.startswith("table"):
             return _die("docker ps table templates are not supported", 64)
         template = _compile_template(fmt, subject="ps")
@@ -1179,7 +909,7 @@ def cmd_ps(argv: list[str]) -> int:
     if code != 0:
         sys.stderr.write(err)
         return code
-    rows = [row for row in rows if _matches_filter(row, filters)]
+    rows = [row for row in rows if _matches_filter(row, compiled_filters)]
     if quiet:
         for row in rows:
             print(row["id"])
@@ -1299,6 +1029,8 @@ def cmd_container(argv: list[str]) -> int:
         return cmd_port(argv[1:])
     if argv[0] == "prune":
         return cmd_container_prune(argv[1:])
+    if argv[0] == "commit":
+        return cmd_commit(argv[1:])
     return _unsupported("container " + " ".join(argv))
 
 
@@ -1357,7 +1089,6 @@ def _parse_run_options(
         "--platform",
         "--publish",
         "--runtime",
-        "--shm-size",
         "--ulimit",
     }
     bool_options = {"--init", "--read-only", "--rm", "--no-dns"}
@@ -1371,19 +1102,27 @@ def _parse_run_options(
     image = None
     command: list[str] = []
 
+    tokens = list(argv)
     i = 0
-    while i < len(argv):
-        current = argv[i]
+    while i < len(tokens):
+        current = tokens[i]
         if current == "--":
-            if i + 1 >= len(argv):
+            if i + 1 >= len(tokens):
                 raise ShimError("run requires an image", 64)
-            image = argv[i + 1]
-            command = argv[i + 2:]
+            image = tokens[i + 1]
+            command = tokens[i + 2:]
             break
         if not current.startswith("-"):
             image = current
-            command = argv[i + 1:]
+            command = tokens[i + 1:]
             break
+
+        expanded = _split_short_cluster(
+            current, bool_flags="dit", value_flags="lwevmupc"
+        )
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
+            continue
 
         arg, inline_value = _split_long(current)
 
@@ -1395,43 +1134,45 @@ def _parse_run_options(
         elif arg in ("-t", "--tty"):
             if _parse_bool_flag(arg, inline_value):
                 opts.append("-t")
-        elif current in ("-it", "-ti"):
-            opts.extend(["-i", "-t"])
         elif arg == "--name":
-            value, i = _consume_value(argv, i, "--name", inline_value)
+            value, i = _consume_value(tokens, i, "--name", inline_value)
             name = value
             opts.extend(["--name", value])
             continue
         elif arg in ("--label", "-l"):
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend(["--label", value])
             continue
         elif arg in ("--workdir", "--cwd", "-w"):
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend(["-w", value])
             continue
         elif arg in ("--env", "-e"):
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend(["-e", value])
             continue
         elif arg in ("--volume", "-v"):
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend(_translate_volume(value))
             continue
         elif arg == "--mount":
-            value, i = _consume_value(argv, i, arg, inline_value)
-            opts.extend(["--mount", value])
+            value, i = _consume_value(tokens, i, arg, inline_value)
+            opts.extend(["--mount", _validate_mount_spec(value)])
             continue
         elif arg == "--tmpfs":
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend(["--tmpfs", _tmpfs_path(value)])
             continue
         elif arg in ("--memory", "-m"):
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend(["--memory", _normalize_memory(value)])
             continue
+        elif arg == "--shm-size":
+            value, i = _consume_value(tokens, i, arg, inline_value)
+            opts.extend(["--shm-size", _normalize_memory(value)])
+            continue
         elif arg == "--cpus":
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend(["--cpus", _normalize_cpus(value)])
             continue
         elif arg in ("-c", "--cpu-shares"):
@@ -1441,23 +1182,29 @@ def _parse_run_options(
                 64,
             )
         elif arg in ("--user", "-u"):
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend(["--user", value])
             continue
         elif arg == "--network":
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             if value == "none":
-                raise ShimError("Docker --network=none has no verified Apple container equivalent; refusing unsafe translation", 64)
+                raise ShimError(
+                    "Docker --network=none has no verified Apple container equivalent; refusing unsafe translation",
+                    64,
+                )
             opts.extend(["--network", value])
             continue
         elif arg in ("--security-opt", "--pids-limit", "--storage-opt"):
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             _debug(f"accepted no-op run option {arg}={value}")
             continue
         elif arg in unsupported_apple_options:
-            raise ShimError(f"unsupported docker run option for Apple container: {current}", 64)
+            raise ShimError(
+                f"unsupported docker run option for Apple container: {current}",
+                64,
+            )
         elif arg in value_options or arg == "-p":
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend([arg, value])
             continue
         elif arg in bool_options:
@@ -1472,7 +1219,9 @@ def _parse_run_options(
     return opts, image, command, detach, name
 
 
-def _print_new_container_id(result: subprocess.CompletedProcess[str], fallback: str | None) -> int:
+def _print_new_container_id(
+    result: subprocess.CompletedProcess[str], fallback: str | None
+) -> int:
     """Print the container ID from a run -d / create, Docker-style (one ID line)."""
     if result.returncode != 0:
         _print_completed(result)
@@ -1514,18 +1263,19 @@ def cmd_build(argv: list[str]) -> int:
     }
     bool_options = {"--no-cache", "--pull", "--quiet"}
 
+    tokens = list(argv)
     i = 0
-    while i < len(argv):
-        current = argv[i]
+    while i < len(tokens):
+        current = tokens[i]
         if current in ("-h", "--help"):
             return _run_container_passthrough(["build", "--help"])
         if current == "--":
-            if i + 1 < len(argv):
+            if i + 1 < len(tokens):
                 if saw_context:
                     return _die("build accepts only one context directory", 64)
-                context = argv[i + 1]
+                context = tokens[i + 1]
                 saw_context = True
-                if i + 2 < len(argv):
+                if i + 2 < len(tokens):
                     return _die("build accepts only one context directory", 64)
             break
         if not current.startswith("-"):
@@ -1536,21 +1286,28 @@ def cmd_build(argv: list[str]) -> int:
             i += 1
             continue
 
+        expanded = _split_short_cluster(
+            current, bool_flags="q", value_flags="tfmoc"
+        )
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
+            continue
+
         arg, inline_value = _split_long(current)
         if arg in ("--tag", "-t"):
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend(["--tag", value])
             continue
         if arg in ("--file", "-f"):
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend(["--file", value])
             continue
         if arg in ("--memory", "-m"):
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend(["--memory", _normalize_memory(value)])
             continue
         if arg == "--cpus":
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend(["--cpus", _normalize_cpus(value)])
             continue
         if arg in ("-c", "--cpu-shares"):
@@ -1560,11 +1317,11 @@ def cmd_build(argv: list[str]) -> int:
                 64,
             )
         if arg in ("--output", "-o"):
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend(["--output", value])
             continue
         if arg in value_options:
-            value, i = _consume_value(argv, i, arg, inline_value)
+            value, i = _consume_value(tokens, i, arg, inline_value)
             opts.extend([arg, value])
             continue
         if arg in bool_options or arg == "-q":
@@ -1614,19 +1371,27 @@ def cmd_start(argv: list[str]) -> int:
     attach = False
     interactive = False
     ids: list[str] = []
-    for raw in argv:
+    tokens = list(argv)
+    i = 0
+    while i < len(tokens):
+        raw = tokens[i]
+        if raw == "--":
+            ids.extend(tokens[i + 1:])
+            break
+        expanded = _split_short_cluster(raw, bool_flags="ai")
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
+            continue
         arg, value = _split_long(raw)
         if arg in ("-a", "--attach"):
             attach = _parse_bool_flag(arg, value)
         elif arg in ("-i", "--interactive"):
             interactive = _parse_bool_flag(arg, value)
-        elif raw in ("-ai", "-ia"):
-            attach = True
-            interactive = True
         elif raw.startswith("-"):
             return _die(f"unsupported start option: {raw}", 64)
         else:
             ids.append(raw)
+        i += 1
     if not ids:
         return _die("start requires at least one container", 64)
     if (attach or interactive) and len(ids) != 1:
@@ -1656,29 +1421,30 @@ def cmd_start(argv: list[str]) -> int:
 
 def cmd_stop(argv: list[str]) -> int:
     timeout = None
-    signal = None
+    stop_signal = None
     ids: list[str] = []
+    tokens = list(argv)
     i = 0
-    while i < len(argv):
-        arg, value = _split_long(argv[i])
+    while i < len(tokens):
+        current = tokens[i]
+        if current == "--":
+            ids.extend(tokens[i + 1:])
+            break
+        expanded = _split_short_cluster(current, value_flags="ts")
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
+            continue
+        arg, value = _split_long(current)
         if arg in ("-t", "--time", "--timeout"):
-            if value is None:
-                value, i = _take_value(argv, i, arg)
-            else:
-                i += 1
-            timeout = value
+            timeout, i = _consume_value(tokens, i, arg, value)
             continue
         elif arg in ("-s", "--signal"):
-            if value is None:
-                value, i = _take_value(argv, i, arg)
-            else:
-                i += 1
-            signal = value
+            stop_signal, i = _consume_value(tokens, i, arg, value)
             continue
-        elif argv[i].startswith("-"):
-            return _die(f"unsupported stop option: {argv[i]}", 64)
+        elif current.startswith("-"):
+            return _die(f"unsupported stop option: {current}", 64)
         else:
-            ids.append(argv[i])
+            ids.append(current)
         i += 1
     if not ids:
         return _die("stop requires at least one container", 64)
@@ -1688,8 +1454,8 @@ def cmd_stop(argv: list[str]) -> int:
         args = ["stop"]
         if timeout is not None:
             args.extend(["--time", timeout])
-        if signal is not None:
-            args.extend(["--signal", signal])
+        if stop_signal is not None:
+            args.extend(["--signal", stop_signal])
         args.append(ident)
         result = _run_container_capture(args)
         if result.returncode != 0:
@@ -1703,7 +1469,17 @@ def cmd_stop(argv: list[str]) -> int:
 def cmd_rm(argv: list[str]) -> int:
     force = False
     ids: list[str] = []
-    for raw in argv:
+    tokens = list(argv)
+    i = 0
+    while i < len(tokens):
+        raw = tokens[i]
+        if raw == "--":
+            ids.extend(tokens[i + 1:])
+            break
+        expanded = _split_short_cluster(raw, bool_flags="f")
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
+            continue
         arg, value = _split_long(raw)
         if arg in ("-f", "--force"):
             force = _parse_bool_flag(arg, value)
@@ -1711,6 +1487,7 @@ def cmd_rm(argv: list[str]) -> int:
             return _die(f"unsupported rm option: {raw}", 64)
         else:
             ids.append(raw)
+        i += 1
     if not ids:
         return _die("rm requires at least one container", 64)
 
@@ -1735,13 +1512,26 @@ def cmd_exec(argv: list[str]) -> int:
     ident = None
     command: list[str] = []
 
+    tokens = list(argv)
     i = 0
-    while i < len(argv):
-        current = argv[i]
+    while i < len(tokens):
+        current = tokens[i]
+        if current == "--":
+            if i + 1 >= len(tokens):
+                return _die("exec requires a container", 64)
+            ident = tokens[i + 1]
+            command = tokens[i + 2:]
+            break
         if not current.startswith("-"):
             ident = current
-            command = argv[i + 1:]
+            command = tokens[i + 1:]
             break
+        expanded = _split_short_cluster(
+            current, bool_flags="dit", value_flags="euw"
+        )
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
+            continue
         arg, value = _split_long(current)
         if arg in ("-d", "--detach"):
             if _parse_bool_flag(arg, value):
@@ -1753,23 +1543,20 @@ def cmd_exec(argv: list[str]) -> int:
         elif arg in ("-t", "--tty"):
             if _parse_bool_flag(arg, value):
                 opts.append("-t")
-        elif current in ("-it", "-ti"):
-            interactive = True
-            opts.extend(["-i", "-t"])
         elif arg in ("--env", "-e"):
-            val, i = _consume_value(argv, i, arg, value)
+            val, i = _consume_value(tokens, i, arg, value)
             opts.extend(["-e", val])
             continue
         elif arg == "--env-file":
-            val, i = _consume_value(argv, i, arg, value)
+            val, i = _consume_value(tokens, i, arg, value)
             opts.extend(["--env-file", val])
             continue
         elif arg in ("--user", "-u"):
-            val, i = _consume_value(argv, i, arg, value)
+            val, i = _consume_value(tokens, i, arg, value)
             opts.extend(["--user", val])
             continue
         elif arg in ("--workdir", "-w"):
-            val, i = _consume_value(argv, i, arg, value)
+            val, i = _consume_value(tokens, i, arg, value)
             opts.extend(["-w", val])
             continue
         else:
@@ -1781,19 +1568,10 @@ def cmd_exec(argv: list[str]) -> int:
     if not command:
         return _die("exec requires a command", 64)
 
-    cmd = [_container_bin(), "exec", *opts, ident, *command]
-    _debug("container exec: " + json.dumps(cmd))
-    try:
-        result = subprocess.run(
-            cmd,
-            stdin=sys.stdin if interactive else subprocess.DEVNULL,
-            stdout=sys.stdout,
-            stderr=sys.stderr,
-            check=False,
-        )
-    except FileNotFoundError:
-        return _die(f"Apple container CLI not found: {_container_bin()}")
-    return result.returncode
+    return _run_container_passthrough(
+        ["exec", *opts, ident, *command],
+        stdin=sys.stdin if interactive else subprocess.DEVNULL,
+    )
 
 
 def cmd_create(argv: list[str]) -> int:
@@ -1810,14 +1588,20 @@ def cmd_create(argv: list[str]) -> int:
 def cmd_logs(argv: list[str]) -> int:
     opts: list[str] = []
     ident = None
+    tokens = list(argv)
     i = 0
-    while i < len(argv):
-        arg, value = _split_long(argv[i])
+    while i < len(tokens):
+        current = tokens[i]
+        expanded = _split_short_cluster(current, bool_flags="f", value_flags="n")
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
+            continue
+        arg, value = _split_long(current)
         if arg in ("-f", "--follow"):
             if _parse_bool_flag(arg, value):
                 opts.append("--follow")
         elif arg in ("-n", "--tail"):
-            value, i = _consume_value(argv, i, arg, value)
+            value, i = _consume_value(tokens, i, arg, value)
             # Docker's default `--tail all` maps to Apple's "omit -n" (print all).
             if value != "all":
                 opts.extend(["-n", value])
@@ -1825,10 +1609,13 @@ def cmd_logs(argv: list[str]) -> int:
         elif arg == "--boot":
             if _parse_bool_flag(arg, value):
                 opts.append("--boot")
-        elif argv[i].startswith("-"):
-            return _die(f"unsupported docker logs option for Apple container: {argv[i]}", 64)
+        elif current.startswith("-"):
+            return _die(
+                f"unsupported docker logs option for Apple container: {current}",
+                64,
+            )
         else:
-            ident = argv[i]
+            ident = current
         i += 1
     if ident is None:
         return _die("logs requires a container", 64)
@@ -1878,16 +1665,25 @@ def cmd_cp(argv: list[str]) -> int:
 def cmd_restart(argv: list[str]) -> int:
     timeout = None
     ids: list[str] = []
+    tokens = list(argv)
     i = 0
-    while i < len(argv):
-        arg, value = _split_long(argv[i])
-        if arg in ("-t", "--time", "--timeout"):
-            timeout, i = _consume_value(argv, i, arg, value)
+    while i < len(tokens):
+        current = tokens[i]
+        if current == "--":
+            ids.extend(tokens[i + 1:])
+            break
+        expanded = _split_short_cluster(current, value_flags="t")
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
             continue
-        elif argv[i].startswith("-"):
-            return _die(f"unsupported restart option: {argv[i]}", 64)
+        arg, value = _split_long(current)
+        if arg in ("-t", "--time", "--timeout"):
+            timeout, i = _consume_value(tokens, i, arg, value)
+            continue
+        elif current.startswith("-"):
+            return _die(f"unsupported restart option: {current}", 64)
         else:
-            ids.append(argv[i])
+            ids.append(current)
         i += 1
     if not ids:
         return _die("restart requires at least one container", 64)
@@ -1919,16 +1715,25 @@ def cmd_restart(argv: list[str]) -> int:
 def cmd_export(argv: list[str]) -> int:
     output = None
     ident = None
+    tokens = list(argv)
     i = 0
-    while i < len(argv):
-        arg, value = _split_long(argv[i])
-        if arg in ("-o", "--output"):
-            output, i = _consume_value(argv, i, arg, value)
+    while i < len(tokens):
+        current = tokens[i]
+        expanded = _split_short_cluster(current, value_flags="o")
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
             continue
-        elif argv[i].startswith("-"):
-            return _die(f"unsupported docker export option for Apple container: {argv[i]}", 64)
+        arg, value = _split_long(current)
+        if arg in ("-o", "--output"):
+            output, i = _consume_value(tokens, i, arg, value)
+            continue
+        elif current.startswith("-"):
+            return _die(
+                f"unsupported docker export option for Apple container: {current}",
+                64,
+            )
         else:
-            ident = argv[i]
+            ident = current
         i += 1
     if ident is None:
         return _die("export requires a container", 64)
@@ -1939,25 +1744,77 @@ def cmd_export(argv: list[str]) -> int:
     return _run_container_passthrough(args)
 
 
+def cmd_commit(argv: list[str]) -> int:
+    positionals: list[str] = []
+    tokens = list(argv)
+    i = 0
+    while i < len(tokens):
+        current = tokens[i]
+        if current == "--":
+            positionals.extend(tokens[i + 1:])
+            break
+        expanded = _split_short_cluster(
+            current, bool_flags="p", value_flags="acm"
+        )
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
+            continue
+        arg, _inline_value = _split_long(current)
+        if arg in (
+            "-a",
+            "--author",
+            "-c",
+            "--change",
+            "-m",
+            "--message",
+            "-p",
+            "--pause",
+            "--no-pause",
+        ):
+            return _die(
+                f"unsupported docker commit option for Apple container: {arg}",
+                64,
+            )
+        if current.startswith("-"):
+            return _die(f"unsupported docker commit option: {current}", 64)
+        positionals.append(current)
+        i += 1
+    if len(positionals) != 2:
+        return _die("commit requires CONTAINER and REPOSITORY[:TAG]", 64)
+    return _run_container_passthrough(["commit", positionals[0], positionals[1]])
+
+
 def cmd_login(argv: list[str]) -> int:
     opts: list[str] = []
     server = None
+    tokens = list(argv)
     i = 0
-    while i < len(argv):
-        arg, value = _split_long(argv[i])
+    while i < len(tokens):
+        current = tokens[i]
+        expanded = _split_short_cluster(current, value_flags="up")
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
+            continue
+        arg, value = _split_long(current)
         if arg in ("-u", "--username"):
-            value, i = _consume_value(argv, i, arg, value)
+            value, i = _consume_value(tokens, i, arg, value)
             opts.extend(["--username", value])
             continue
         elif arg == "--password-stdin":
             if _parse_bool_flag(arg, value):
                 opts.append("--password-stdin")
         elif arg in ("-p", "--password"):
-            return _die("docker login -p/--password is unsupported; use --password-stdin", 64)
-        elif argv[i].startswith("-"):
-            return _die(f"unsupported docker login option for Apple container: {argv[i]}", 64)
+            return _die(
+                "docker login -p/--password is unsupported; use --password-stdin",
+                64,
+            )
+        elif current.startswith("-"):
+            return _die(
+                f"unsupported docker login option for Apple container: {current}",
+                64,
+            )
         else:
-            server = argv[i]
+            server = current
         i += 1
     if server is None:
         return _die("login requires a registry server (Apple container has no default registry)", 64)
@@ -2051,19 +1908,26 @@ def cmd_container_prune(argv: list[str]) -> int:
 def cmd_system_prune(argv: list[str]) -> int:
     prune_volumes = False
     prune_all_images = False
-    for arg in argv:
-        key, inline_value = _split_long(arg)
+    tokens = list(argv)
+    i = 0
+    while i < len(tokens):
+        current = tokens[i]
+        expanded = _split_short_cluster(current, bool_flags="af")
+        if expanded is not None:
+            tokens[i : i + 1] = expanded
+            continue
+        key, inline_value = _split_long(current)
         if key == "--volumes":
             prune_volumes = _parse_bool_flag(key, inline_value)
         elif key in ("-a", "--all"):
             prune_all_images = _parse_bool_flag(key, inline_value)
         elif key in ("-f", "--force"):
             _parse_bool_flag(key, inline_value)
-            continue  # Apple prune never prompts
-        elif arg.startswith("-"):
-            return _die(f"unsupported docker system prune option: {arg}", 64)
+        elif current.startswith("-"):
+            return _die(f"unsupported docker system prune option: {current}", 64)
         else:
-            return _die(f"system prune takes no positional arguments: {arg}", 64)
+            return _die(f"system prune takes no positional arguments: {current}", 64)
+        i += 1
 
     # Map to Apple's per-resource prune subcommands. Non-interactive by nature.
     image_prune = ["image", "prune", "--all"] if prune_all_images else ["image", "prune"]
@@ -2089,9 +1953,9 @@ def print_help() -> None:
     print()
     print("Translated:  version, info, build, run, create, ps, inspect,")
     print("             images, image inspect, port, start, exec, stop, restart, rm,")
-    print("             logs, cp, stats, export, login, logout, system info/df/prune,")
-    print("             container prune")
-    print("Container:   container inspect, container port, container prune")
+    print("             logs, cp, stats, export, commit, login, logout,")
+    print("             system info/df/prune, container prune")
+    print("Container:   container inspect, container port, container prune, container commit")
     print("Inspect fmt: field paths, literal text, and json; not full Go templates")
     print("Compose:     compose up/down/ps/logs/build/pull/exec/start/stop/")
     print("             restart/rm/config/ls (stateless;")
@@ -2101,85 +1965,101 @@ def print_help() -> None:
     print("Unsupported Docker commands and flags fail with a clear, explicit error.")
 
 
+def _dispatch(argv: list[str]) -> int:
+    if not argv:
+        print_help()
+        return 0
+    if argv[0] in ("-h", "--help"):
+        print_help()
+        return 0
+    if argv[0] in ("-v", "--version"):
+        cli = _run_container_capture(["--version"])
+        _print_completed(cli)
+        return cli.returncode
+
+    command = argv[0]
+    rest = argv[1:]
+    if command == "version":
+        return cmd_version(rest)
+    if command == "info":
+        return cmd_info(rest)
+    if command == "image":
+        return cmd_image(rest)
+    if command == "images":
+        return cmd_image(["ls", *rest])
+    if command == "pull":
+        return cmd_image(["pull", *rest])
+    if command == "build":
+        return cmd_build(rest)
+    if command == "ps":
+        return cmd_ps(rest)
+    if command == "inspect":
+        return cmd_inspect(rest)
+    if command == "container":
+        return cmd_container(rest)
+    if command == "port":
+        return cmd_port(rest)
+    if command == "run":
+        return cmd_run(rest)
+    if command == "start":
+        return cmd_start(rest)
+    if command == "stop":
+        return cmd_stop(rest)
+    if command in ("rm", "delete"):
+        return cmd_rm(rest)
+    if command == "exec":
+        return cmd_exec(rest)
+    if command == "create":
+        return cmd_create(rest)
+    if command == "logs":
+        return cmd_logs(rest)
+    if command in ("cp", "copy"):
+        return cmd_cp(rest)
+    if command == "stats":
+        return cmd_stats(rest)
+    if command == "restart":
+        return cmd_restart(rest)
+    if command == "rmi":
+        return cmd_image(["rm", *rest])
+    if command in ("tag", "push", "save", "load"):
+        return cmd_image([command, *rest])
+    if command == "export":
+        return cmd_export(rest)
+    if command == "commit":
+        return cmd_commit(rest)
+    if command == "login":
+        return cmd_login(rest)
+    if command == "logout":
+        return cmd_logout(rest)
+    if command in ("network", "volume"):
+        return cmd_family(command, rest)
+    if command == "system":
+        return cmd_system(rest)
+    if command == "kill":
+        return cmd_proxy([command, *rest])
+    if command == "compose":
+        from . import compose
+
+        return compose.main(rest)
+    return _unsupported(command)
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
-        if not argv:
-            print_help()
-            return 0
-        if argv[0] in ("-h", "--help"):
-            print_help()
-            return 0
-        if argv[0] in ("-v", "--version"):
-            cli = _run_container_capture(["--version"])
-            _print_completed(cli)
-            return cli.returncode
-
-        command = argv[0]
-        rest = argv[1:]
-        if command == "version":
-            return cmd_version(rest)
-        if command == "info":
-            return cmd_info(rest)
-        if command == "image":
-            return cmd_image(rest)
-        if command == "images":
-            return cmd_image(["ls", *rest])
-        if command == "pull":
-            return cmd_image(["pull", *rest])
-        if command == "build":
-            return cmd_build(rest)
-        if command == "ps":
-            return cmd_ps(rest)
-        if command == "inspect":
-            return cmd_inspect(rest)
-        if command == "container":
-            return cmd_container(rest)
-        if command == "port":
-            return cmd_port(rest)
-        if command == "run":
-            return cmd_run(rest)
-        if command == "start":
-            return cmd_start(rest)
-        if command == "stop":
-            return cmd_stop(rest)
-        if command in ("rm", "delete"):
-            return cmd_rm(rest)
-        if command == "exec":
-            return cmd_exec(rest)
-        if command == "create":
-            return cmd_create(rest)
-        if command == "logs":
-            return cmd_logs(rest)
-        if command in ("cp", "copy"):
-            return cmd_cp(rest)
-        if command == "stats":
-            return cmd_stats(rest)
-        if command == "restart":
-            return cmd_restart(rest)
-        if command == "rmi":
-            return cmd_image(["rm", *rest])
-        if command in ("tag", "push", "save", "load"):
-            return cmd_image([command, *rest])
-        if command == "export":
-            return cmd_export(rest)
-        if command == "login":
-            return cmd_login(rest)
-        if command == "logout":
-            return cmd_logout(rest)
-        if command in ("network", "volume"):
-            return cmd_family(command, rest)
-        if command == "system":
-            return cmd_system(rest)
-        if command == "kill":
-            return cmd_proxy([command, *rest])
-        if command == "compose":
-            from . import compose
-
-            return compose.main(rest)
-        return _unsupported(command)
+        return _normalize_returncode(_dispatch(argv))
     except ShimError as exc:
         return _die(str(exc), exc.code)
+    except BrokenPipeError:
+        try:
+            devnull = os.open(os.devnull, os.O_WRONLY)
+            try:
+                os.dup2(devnull, sys.stdout.fileno())
+            finally:
+                os.close(devnull)
+        except (OSError, ValueError, AttributeError):
+            pass
+        return 141
     except KeyboardInterrupt:
         return 130
 

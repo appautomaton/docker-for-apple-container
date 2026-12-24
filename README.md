@@ -105,7 +105,11 @@ verified Apple equivalent exists, the shim refuses it explicitly.
   prints the new container ID
 - `docker ps -a --filter ... --format ...` with Docker-shaped default columns,
   JSON lines, and bounded templates. Stateless filters cover `id`, `name`,
-  `label`, `status`, `ancestor`, `network`, and `volume`.
+  `label`, `status`, `ancestor`, `network`, and `volume`: repeated `label=`
+  filters are AND-ed, repeated same-key filters for the other keys are OR-ed,
+  and distinct keys are AND-ed. `name=` matches by regex (with or without a
+  leading `/`), `ancestor=` matches image reference, repository, `repo:tag`,
+  or image ID / 12-char short ID prefix, and `-q` overrides `--format`.
 - `docker inspect [--type container] [-f|--format TEMPLATE] CONTAINER...`
 - `docker container inspect ...` is an alias for `docker inspect`
 - `docker port CONTAINER [PRIVATE_PORT[/PROTO]]` and
@@ -118,6 +122,10 @@ verified Apple equivalent exists, the shim refuses it explicitly.
   user, environment, environment-file, and working-directory options
 - `docker stop [-s SIGNAL] [-t N] CONTAINER...`
 - `docker rm [-f] CONTAINER`
+
+Translated commands accept combined short flags (such as `-aq`, `-dit`, `-af`,
+`-fn50`) and attached short option values (such as `-eFOO=bar`, `-m512m`)
+before positional arguments.
 
 `docker inspect` supports a deliberate template subset: case-sensitive field
 paths, optional whitespace, multiple expressions mixed with literal text, and
@@ -153,6 +161,10 @@ configuration, and root filesystem layers. Image-list templates support
   Note: Apple `container export` requires the container to be **stopped**
   (Docker also exports running ones). The shim surfaces Apple's "container
   is not stopped" error rather than silently stopping it for you.
+- `docker commit CONTAINER REPOSITORY[:TAG]` and `docker container commit ...`
+  map directly onto `container commit`. Docker metadata and pause flags
+  (`-a`/`--author`, `-c`/`--change`, `-m`/`--message`, `-p`/`--pause`,
+  `--no-pause`) have no Apple equivalent and are refused with exit 64.
 - `docker login [-u USER] [--password-stdin] SERVER` and `docker logout SERVER`
   delegate to `container registry login/logout`. **Apple stores the
   credential. The shim keeps nothing.** Docker `-p/--password` is refused in
@@ -266,7 +278,7 @@ anonymous-volume removal remain intentionally out of scope.
 ### Refused, by design
 
 Commands and flags with no verified Apple equivalent fail loudly:
-`docker system events` (a stateful watcher), `docker commit`/`diff`/`rename`/
+`docker system events` (a stateful watcher), `docker diff`/`rename`/
 `history`/`import` (no Apple equivalent), `docker run --network=none`,
 `docker run --add-host/--hostname`, and any unknown command.
 
@@ -275,8 +287,14 @@ Commands and flags with no verified Apple equivalent fail loudly:
 - `--security-opt`, `--pids-limit`, and `--storage-opt` on `run` are accepted as
   **silent no-ops**. Apple `container` documents no equivalent, so a container
   may be less constrained than the flag implies.
-- `docker run -v host:ctr:ro` becomes an Apple `--mount` bind (only `ro` mode is
-  honored). `--tmpfs` option suffixes are reduced to the mount path.
+- `docker run -v` maps host-path sources (`.`, `/`, `~`, or containing `/`) to
+  Apple `--mount type=bind,...` and bare volume names to
+  `--mount type=volume,...`. Both `ro` and `rw` modes are honored; conflicting
+  `ro`+`rw` modes and commas in mount paths are refused, and other Docker mode
+  suffixes are ignored. `--tmpfs` option suffixes are reduced to the mount path.
+- Explicit `--mount` values reject CSV-quoted syntax (`"`) and falsy readonly
+  directives (`readonly=false`, `readonly=0`, `ro=false`, `ro=0`), which Apple
+  `container` does not handle safely.
 
 ## State
 

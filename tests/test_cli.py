@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 
@@ -101,7 +103,13 @@ def image_record(reference):
 
 
 def memory_bytes(value):
-    units = {"K": 1024, "M": 1024**2, "G": 1024**3}
+    units = {
+        "K": 1024,
+        "M": 1024**2,
+        "G": 1024**3,
+        "T": 1024**4,
+        "P": 1024**5,
+    }
     suffix = value[-1:].upper()
     return int(value[:-1]) * units[suffix] if suffix in units else int(value)
 
@@ -116,11 +124,17 @@ def mount_record(value):
         else:
             flags.add(part)
     mount_type = fields.get("type", "bind")
-    encoded_type = {"tmpfs": {}} if mount_type == "tmpfs" else {"virtiofs": {}}
+    source = fields.get("source", "tmpfs" if mount_type == "tmpfs" else "")
+    if mount_type == "tmpfs":
+        encoded_type = {"tmpfs": {}}
+    elif mount_type == "volume":
+        encoded_type = {"volume": {"name": source}}
+    else:
+        encoded_type = {"virtiofs": {}}
     options = ["ro"] if "readonly" in flags else []
     return {
         "type": encoded_type,
-        "source": fields.get("source", "tmpfs" if mount_type == "tmpfs" else ""),
+        "source": source,
         "destination": fields.get("target", ""),
         "options": options,
     }
@@ -511,6 +525,10 @@ if args and args[0] == "export":
     print("EXPORT " + " ".join(args[1:]))
     raise SystemExit(0)
 
+if args and args[0] == "commit":
+    print("COMMIT " + " ".join(args[1:]))
+    raise SystemExit(0)
+
 if args and args[0] in ("network", "volume"):
     print(args[0].upper() + " " + " ".join(args[1:]))
     raise SystemExit(0)
@@ -748,8 +766,8 @@ class CLIContractTests(ShimCLITestCase):
         self.assertIn("no verified Apple container equivalent", result.stderr)
 
     def test_unsupported_command_is_explicit(self) -> None:
-        # `commit` has no Apple container equivalent and stays refused.
-        result = self.docker("commit", "abc", "img:tag")
+        # `diff` has no Apple container equivalent and stays refused.
+        result = self.docker("diff", "abc")
         self.assertEqual(result.returncode, 64)
         self.assertIn("unsupported Docker command", result.stderr)
 
@@ -1396,6 +1414,461 @@ class CLIContractTests(ShimCLITestCase):
         self.assertIsNotNone(five)
         assert five is not None
         self.assertEqual(five.microsecond, 123450)
+
+    def test_volume_named_and_bind_translation_and_validation(self) -> None:
+        named = self.docker(
+            "run",
+            "-d",
+            "--name",
+            "vol-test",
+            "-v",
+            "mydata:/var/lib/data",
+            "-v",
+            "cachevol:/cache:ro",
+            "-v",
+            "./rel:/rel:rw",
+            "-v",
+            "../parent:/parent:rw,z",
+            "-v",
+            "~/home:/home:ro,delegated",
+            "-v",
+            "sub/dir:/sub",
+            "alpine",
+            "sleep",
+            "infinity",
+        )
+        self.assertEqual(named.returncode, 0, named.stderr)
+        last_run = [c for c in self.container_calls() if c and c[0] == "run"][-1]
+        mounts = [
+            last_run[idx + 1]
+            for idx, tok in enumerate(last_run)
+            if tok == "--mount"
+        ]
+        self.assertEqual(
+            mounts,
+            [
+                "type=volume,source=mydata,target=/var/lib/data",
+                "type=volume,source=cachevol,target=/cache,readonly",
+                "type=bind,source=./rel,target=/rel",
+                "type=bind,source=../parent,target=/parent",
+                "type=bind,source=~/home,target=/home,readonly",
+                "type=bind,source=sub/dir,target=/sub",
+            ],
+        )
+
+        inspected = self.docker("inspect", "vol-test")
+        self.assertEqual(inspected.returncode, 0, inspected.stderr)
+        [obj] = json.loads(inspected.stdout)
+        self.assertEqual(obj["Mounts"][0]["Type"], "volume")
+        self.assertEqual(obj["Mounts"][0]["Name"], "mydata")
+        self.assertEqual(obj["Mounts"][0]["Driver"], "local")
+        self.assertTrue(obj["Mounts"][0]["RW"])
+        self.assertEqual(obj["Mounts"][1]["Type"], "volume")
+        self.assertFalse(obj["Mounts"][1]["RW"])
+
+        bad_volumes = (
+            "/anonymous-only",
+            ":/empty-source",
+            "/empty-target:",
+            "/host:/data:ro,rw",
+            "/host:/data:rw:ro",
+            "/a,b:/data",
+            "/host:/a,b",
+            "vol,name:/data",
+        )
+        for spec in bad_volumes:
+            with self.subTest(spec=spec):
+                res = self.docker("run", "-d", "-v", spec, "alpine", "true")
+                self.assertEqual(res.returncode, 64, res.stderr)
+
+    def test_explicit_mount_safety_checks(self) -> None:
+        ok = self.docker(
+            "run",
+            "-d",
+            "--name",
+            "mount-ok",
+            "--mount",
+            "type=volume,source=app_data,target=/data",
+            "--mount",
+            "type=bind,source=/host,target=/ro,readonly",
+            "alpine",
+            "sleep",
+            "infinity",
+        )
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+
+        bad_mounts = (
+            'type=bind,"source=/a,b",target=/data',
+            "type=bind,source=/host,target=/data,readonly=false",
+            "type=bind,source=/host,target=/data,readonly=0",
+            "type=bind,source=/host,target=/data,ro=false",
+            "type=bind,source=/host,target=/data,ro=0",
+            "type=bind,source=/host,target=/data,READONLY=FALSE",
+        )
+        for spec in bad_mounts:
+            with self.subTest(spec=spec):
+                res = self.docker("run", "-d", "--mount", spec, "alpine", "true")
+                self.assertEqual(res.returncode, 64, res.stderr)
+
+    def test_memory_units_and_shm_size_normalization(self) -> None:
+        res = self.docker(
+            "run",
+            "-d",
+            "--name",
+            "mem-norm",
+            "--memory",
+            "1.5g",
+            "--shm-size",
+            "64m",
+            "alpine",
+            "sleep",
+            "infinity",
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        last_run = [c for c in self.container_calls() if c and c[0] == "run"][-1]
+        mem_idx = last_run.index("--memory")
+        shm_idx = last_run.index("--shm-size")
+        self.assertEqual(last_run[mem_idx + 1], "1536M")
+        self.assertEqual(last_run[shm_idx + 1], "64M")
+
+        cases = (
+            ("512mb", "512M"),
+            ("2GiB", "2G"),
+            ("0.5GiB", "512M"),
+            ("1.5g", "1536M"),
+            ("2.0g", "2G"),
+            ("0.5k", "512"),
+            ("1024b", "1024"),
+            ("1048576", "1048576"),
+            (" 256mib ", "256M"),
+        )
+        for raw, expected in cases:
+            with self.subTest(raw=raw):
+                self.clear_container_calls()
+                r = self.docker(
+                    "run", "--rm", "--memory", raw, "alpine", "true"
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                call = self.container_calls()[-1]
+                self.assertEqual(call[call.index("--memory") + 1], expected)
+
+        for bad in ("1.3k", "1.5b", "-512m", "512x", "", "abc"):
+            with self.subTest(bad=bad):
+                r = self.docker("run", "--rm", "--memory", bad, "alpine", "true")
+                self.assertEqual(r.returncode, 64, r.stderr)
+
+    def test_combined_short_flags_and_attached_values(self) -> None:
+        # run: combined bools, attached value flags, and untouched container command flags
+        run_res = self.docker(
+            "run",
+            "-dit",
+            "-lrole=web",
+            "-w/app",
+            "-eFOO=bar",
+            "-e=BAZ=qux",
+            "-v/host:/data:ro",
+            "-m512mb",
+            "-u1000:1000",
+            "-p8080:80",
+            "--name",
+            "short-run",
+            "alpine",
+            "ls",
+            "-la",
+        )
+        self.assertEqual(run_res.returncode, 0, run_res.stderr)
+        last_run = [c for c in self.container_calls() if c and c[0] == "run"][-1]
+        self.assertIn("-i", last_run)
+        self.assertIn("-t", last_run)
+        self.assertIn("FOO=bar", last_run)
+        self.assertIn("BAZ=qux", last_run)
+        self.assertIn("512M", last_run)
+        self.assertEqual(last_run[-3:], ["alpine", "ls", "-la"])
+
+        # run -c attached refused
+        bad_run_c = self.docker("run", "-c1024", "alpine", "true")
+        self.assertEqual(bad_run_c.returncode, 64)
+        self.assertIn("--cpu-shares", bad_run_c.stderr)
+
+        # unknown short cluster fails cleanly
+        bad_run_cluster = self.docker("run", "-dz", "alpine", "true")
+        self.assertEqual(bad_run_cluster.returncode, 64)
+
+        # ps: -aq, -afstatus=running, -f=label=role=web
+        ps_aq = self.docker("ps", "-aq")
+        self.assertEqual(ps_aq.returncode, 0, ps_aq.stderr)
+        self.assertIn("short-run", ps_aq.stdout.splitlines())
+
+        ps_af = self.docker("ps", "-afstatus=running", "-f=label=role=web", "-q")
+        self.assertEqual(ps_af.returncode, 0, ps_af.stderr)
+        self.assertEqual(ps_af.stdout.strip(), "short-run")
+
+        self.assertEqual(self.docker("ps", "-az").returncode, 64)
+
+        # images: -qq
+        img_qq = self.docker("images", "-qq")
+        self.assertEqual(img_qq.returncode, 0, img_qq.stderr)
+        self.assertEqual(img_qq.stdout.splitlines(), ["bbbbbbbbbbbb", "cccccccccccc"])
+        self.assertEqual(self.docker("images", "-qz").returncode, 64)
+
+        # build: -qt, -f, -m, -o, -c refused
+        build_args_file = self.root / "build-short.json"
+        self.env["FAKE_CONTAINER_BUILD_ARGS"] = str(build_args_file)
+        build_res = self.docker(
+            "build", "-qtmyimg:1", "-fDockerfile.short", "-m1.5g", "-otype=oci", "."
+        )
+        self.assertEqual(build_res.returncode, 0, build_res.stderr)
+        self.assertEqual(
+            json.loads(build_args_file.read_text()),
+            [
+                "build",
+                "--quiet",
+                "--tag",
+                "myimg:1",
+                "--file",
+                "Dockerfile.short",
+                "--memory",
+                "1536M",
+                "--output",
+                "type=oci",
+                ".",
+            ],
+        )
+        self.assertEqual(self.docker("build", "-c512", ".").returncode, 64)
+
+        # exec: -dit, attached -e/-u/-w, container command flags untouched
+        self.clear_container_calls()
+        exec_res = self.docker(
+            "exec", "-du1000:1000", "-eK=V", "-w/tmp", "short-run", "sh", "-c", "ls -la"
+        )
+        self.assertEqual(exec_res.returncode, 0, exec_res.stderr)
+        self.assertEqual(
+            self.container_calls()[-1],
+            [
+                "exec",
+                "--detach",
+                "--user",
+                "1000:1000",
+                "-e",
+                "K=V",
+                "-w",
+                "/tmp",
+                "short-run",
+                "sh",
+                "-c",
+                "ls -la",
+            ],
+        )
+
+        # logs: -fn50, -fn=25, -fnall
+        self.assertEqual(
+            self.docker("logs", "-fn50", "short-run").stdout.strip(),
+            "LOGS --follow -n 50 short-run",
+        )
+        self.assertEqual(
+            self.docker("logs", "-fn=25", "short-run").stdout.strip(),
+            "LOGS --follow -n 25 short-run",
+        )
+        self.assertEqual(
+            self.docker("logs", "-fnall", "short-run").stdout.strip(),
+            "LOGS --follow short-run",
+        )
+
+        # stop: -t10, -sTERM
+        self.clear_container_calls()
+        stop_res = self.docker("stop", "-t10", "-sTERM", "short-run")
+        self.assertEqual(stop_res.returncode, 0, stop_res.stderr)
+        self.assertEqual(
+            self.container_calls()[-1],
+            ["stop", "--time", "10", "--signal", "TERM", "short-run"],
+        )
+
+        # start: -ia
+        self.clear_container_calls()
+        start_res = self.docker("start", "-ia", "short-run")
+        self.assertEqual(start_res.returncode, 0, start_res.stderr)
+        self.assertEqual(
+            self.container_calls()[-1],
+            ["start", "--attach", "--interactive", "short-run"],
+        )
+
+        # restart: -t5
+        self.clear_container_calls()
+        restart_res = self.docker("restart", "-t5", "short-run")
+        self.assertEqual(restart_res.returncode, 0, restart_res.stderr)
+        self.assertIn(["stop", "--time", "5", "short-run"], self.container_calls())
+
+        # export: -o/tmp/a.tar
+        export_res = self.docker("export", "-o/tmp/a.tar", "short-run")
+        self.assertEqual(export_res.returncode, 0, export_res.stderr)
+        self.assertEqual(export_res.stdout.strip(), "EXPORT -o /tmp/a.tar short-run")
+
+        # login: -ume and refused -psecret
+        login_res = self.docker("login", "-ume", "ghcr.io")
+        self.assertEqual(login_res.returncode, 0, login_res.stderr)
+        self.assertEqual(
+            login_res.stdout.strip(), "REGISTRY login --username me ghcr.io"
+        )
+        self.assertEqual(self.docker("login", "-psecret", "ghcr.io").returncode, 64)
+
+        # system prune: -af / -fa
+        prune_res = self.docker("system", "prune", "-af")
+        self.assertEqual(prune_res.returncode, 0, prune_res.stderr)
+        self.assertIn("IMAGE-PRUNE --all", prune_res.stdout)
+        self.assertEqual(self.docker("system", "prune", "-az").returncode, 64)
+
+        # rm: -ff
+        self.clear_container_calls()
+        rm_res = self.docker("rm", "-ff", "short-run")
+        self.assertEqual(rm_res.returncode, 0, rm_res.stderr)
+        self.assertEqual(self.container_calls()[-1], ["rm", "--force", "short-run"])
+        self.assertEqual(self.docker("rm", "-fx", "short-run").returncode, 64)
+
+    def test_commit_and_container_commit(self) -> None:
+        res = self.docker("commit", "myctr", "myrepo/myimg:v1")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout.strip(), "COMMIT myctr myrepo/myimg:v1")
+
+        alias = self.docker("container", "commit", "myctr", "myrepo/myimg:v2")
+        self.assertEqual(alias.returncode, 0, alias.stderr)
+        self.assertEqual(alias.stdout.strip(), "COMMIT myctr myrepo/myimg:v2")
+
+        ddash = self.docker("commit", "--", "myctr", "myrepo/myimg:v3")
+        self.assertEqual(ddash.returncode, 0, ddash.stderr)
+        self.assertEqual(ddash.stdout.strip(), "COMMIT myctr myrepo/myimg:v3")
+
+        refused_cases = (
+            ("-a", "Alice", "myctr", "img:1"),
+            ("--author=Alice", "myctr", "img:1"),
+            ("-c", "CMD /bin/sh", "myctr", "img:1"),
+            ("--change=ENV A=1", "myctr", "img:1"),
+            ("-m", "snapshot", "myctr", "img:1"),
+            ("-msnapshot", "myctr", "img:1"),
+            ("--message=snapshot", "myctr", "img:1"),
+            ("-p", "myctr", "img:1"),
+            ("--pause=false", "myctr", "img:1"),
+            ("--no-pause", "myctr", "img:1"),
+            ("-pmmsg", "myctr", "img:1"),
+        )
+        for args in refused_cases:
+            with self.subTest(args=args):
+                r = self.docker("commit", *args)
+                self.assertEqual(r.returncode, 64)
+                self.assertIn(
+                    "unsupported docker commit option for Apple container",
+                    r.stderr,
+                )
+
+        for bad_pos in ((), ("myctr",), ("myctr", "img:1", "extra")):
+            with self.subTest(bad_pos=bad_pos):
+                r = self.docker("commit", *bad_pos)
+                self.assertEqual(r.returncode, 64)
+                self.assertIn("commit requires CONTAINER and REPOSITORY[:TAG]", r.stderr)
+
+    def test_passthrough_forwards_sigterm_and_normalizes_exit_code(self) -> None:
+        for mode, expected_rc in (("default", 143), ("trap", 42)):
+            with self.subTest(mode=mode):
+                ready_file = self.root / f"ready-{mode}"
+                sig_fake = self.root / f"sig-container-{mode}"
+                sig_fake.write_text(
+                    f"#!{sys.executable}\n"
+                    + textwrap.dedent(
+                        f"""\
+                        import os, signal, sys, time
+                        from pathlib import Path
+                        if {mode!r} == "trap":
+                            def handler(signum, frame):
+                                sys.exit(42)
+                            signal.signal(signal.SIGTERM, handler)
+                        else:
+                            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+                        Path({str(ready_file)!r}).write_text(str(os.getpid()))
+                        time.sleep(30)
+                        """
+                    )
+                )
+                sig_fake.chmod(0o755)
+                env = dict(self.env, CONTAINER_DOCKER_SHIM_CONTAINER=str(sig_fake))
+                proc = subprocess.Popen(
+                    [sys.executable, str(DOCKER), "logs", "-f", "sig-ctr"],
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                try:
+                    deadline = time.monotonic() + 5.0
+                    while not ready_file.exists() and time.monotonic() < deadline:
+                        time.sleep(0.02)
+                    self.assertTrue(
+                        ready_file.exists(), "child did not reach ready state"
+                    )
+                    proc.send_signal(signal.SIGTERM)
+                    _out, err = proc.communicate(timeout=5)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
+                self.assertEqual(proc.returncode, expected_rc, err)
+
+    def test_oserror_on_unexecutable_container_binary_is_clean(self) -> None:
+        bad_bin = self.root / "not-executable"
+        bad_bin.write_text("#!/bin/sh\necho hi\n")
+        bad_bin.chmod(0o644)
+        self.env["CONTAINER_DOCKER_SHIM_CONTAINER"] = str(bad_bin)
+
+        for cmd in (("ps",), ("logs", "ctr1")):
+            with self.subTest(cmd=cmd):
+                res = self.docker(*cmd)
+                self.assertEqual(res.returncode, 1)
+                self.assertIn("failed to run Apple container CLI", res.stderr)
+                self.assertNotIn("Traceback", res.stderr)
+
+    def test_broken_pipe_exits_141_cleanly(self) -> None:
+        # Generate enough rows so writing stdout reliably hits EPIPE after pipe closes.
+        state = {
+            "containers": {
+                f"ctr-{idx:04d}": {
+                    "id": f"ctr-{idx:04d}",
+                    "configuration": {
+                        "id": f"ctr-{idx:04d}",
+                        "labels": {},
+                        "image": {
+                            "reference": "alpine:latest",
+                            "descriptor": {"digest": "sha256:" + "a" * 64},
+                        },
+                        "initProcess": {"executable": "sleep", "arguments": ["1"]},
+                        "mounts": [],
+                        "publishedPorts": [],
+                        "resources": {"cpus": 1, "memoryInBytes": 1024},
+                        "creationDate": "2026-01-01T00:00:00Z",
+                    },
+                    "status": {
+                        "state": "running",
+                        "startedDate": "2026-01-01T00:00:05Z",
+                        "networks": [],
+                    },
+                }
+                for idx in range(1500)
+            }
+        }
+        Path(self.env["FAKE_CONTAINER_STATE"]).write_text(json.dumps(state))
+        with subprocess.Popen(
+            [sys.executable, str(DOCKER), "ps"],
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            assert proc.stdout is not None
+            assert proc.stderr is not None
+            first_line = proc.stdout.readline()
+            self.assertTrue(first_line)
+            proc.stdout.close()
+            err = proc.stderr.read()
+            rc = proc.wait(timeout=5)
+        self.assertEqual(rc, 141, err)
+        self.assertEqual(err, "")
 
 
 if __name__ == "__main__":
