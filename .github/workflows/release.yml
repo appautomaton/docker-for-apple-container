@@ -21,10 +21,10 @@ jobs:
     permissions:
       id-token: write   # required for trusted publishing
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0   # hatch-vcs derives the version from the release tag
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@v7.1.0
         with:
           python-version: "3.13"
       - name: Run unit test suite
