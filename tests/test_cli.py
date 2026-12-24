@@ -492,11 +492,15 @@ if (
     and args[0] == "image"
     and args[1] in ("tag", "push", "save", "load")
 ):
+    if args[1] == "save" and os.environ.get("FAKE_BINARY_SAVE") == "1":
+        sys.stdout.buffer.write(b"\x1f\x8b\x08\x00\xff\xfe")
+        sys.stdout.buffer.flush()
+        raise SystemExit(0)
     print(args[1].upper() + " " + " ".join(args[2:]))
     raise SystemExit(0)
 
 if args and args[:2] == ["image", "prune"]:
-    print("IMAGE-PRUNE")
+    print("IMAGE-PRUNE" + (" " + " ".join(args[2:]) if args[2:] else ""))
     raise SystemExit(0)
 
 if args and args[0] == "kill":
@@ -938,7 +942,9 @@ class CLIContractTests(ShimCLITestCase):
             if call[:1] == ["exec"] and "/etc/hosts" in " ".join(call)
         ]
         self.assertEqual(len(host_writes), 2)
-        by_container = {call[1]: " ".join(call[2:]) for call in host_writes}
+        for call in host_writes:
+            self.assertEqual(call[1:3], ["--user", "0"])
+        by_container = {call[3]: " ".join(call[4:]) for call in host_writes}
         self.assertIn("192.168.65.3 cli-proxy-api", by_container["cpa-manager"])
         self.assertIn(
             "192.168.65.50 cpa-manager-plus",
@@ -974,7 +980,9 @@ class CLIContractTests(ShimCLITestCase):
             if call[:1] == ["exec"] and "/etc/hosts" in " ".join(call)
         ]
         self.assertEqual(len(host_writes), 2)
-        by_container = {call[1]: " ".join(call[2:]) for call in host_writes}
+        for call in host_writes:
+            self.assertEqual(call[1:3], ["--user", "0"])
+        by_container = {call[3]: " ".join(call[4:]) for call in host_writes}
         self.assertIn("192.168.65.3 cli-proxy-api", by_container["cpa-manager"])
         self.assertIn(
             "192.168.65.50 cpa-manager-plus",
@@ -1233,6 +1241,161 @@ class CLIContractTests(ShimCLITestCase):
         result = self.docker("load", "-i", "/tmp/img.tar")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), "LOAD -i /tmp/img.tar")
+
+    def test_inline_equals_options_do_not_loop_across_commands(self) -> None:
+        run_res = self.docker(
+            "run",
+            "-d",
+            "--name=eq-run",
+            "--label=env=test",
+            "--workdir=/work",
+            "--env=FOO=bar",
+            "--memory=256m",
+            "--cpus=2.0",
+            "--user=1000:1000",
+            "--network=appnet",
+            "--publish=127.0.0.1:8080:80",
+            "alpine:latest",
+            "sleep",
+            "30",
+        )
+        self.assertEqual(run_res.returncode, 0, run_res.stderr)
+        self.assertEqual(run_res.stdout.strip(), "eq-run")
+
+        create_res = self.docker("create", "--name=eq-create", "alpine:latest", "true")
+        self.assertEqual(create_res.returncode, 0, create_res.stderr)
+        self.assertEqual(create_res.stdout.strip(), "eq-create")
+
+        build_args_file = self.root / "build-args.json"
+        self.env["FAKE_CONTAINER_BUILD_ARGS"] = str(build_args_file)
+        build_res = self.docker(
+            "build",
+            "--tag=myimg:1",
+            "--file=Dockerfile.dev",
+            "--memory=1g",
+            "--cpus=2",
+            "--output=type=oci",
+            "--build-arg=A=1",
+            ".",
+        )
+        self.assertEqual(build_res.returncode, 0, build_res.stderr)
+        recorded_build = json.loads(build_args_file.read_text())
+        self.assertEqual(
+            recorded_build,
+            [
+                "build",
+                "--tag",
+                "myimg:1",
+                "--file",
+                "Dockerfile.dev",
+                "--memory",
+                "1G",
+                "--cpus",
+                "2",
+                "--output",
+                "type=oci",
+                "--build-arg",
+                "A=1",
+                ".",
+            ],
+        )
+
+        logs_res = self.docker("logs", "--tail=50", "eq-run")
+        self.assertEqual(logs_res.returncode, 0, logs_res.stderr)
+        self.assertEqual(logs_res.stdout.strip(), "LOGS -n 50 eq-run")
+
+        logs_all = self.docker("logs", "--tail=all", "eq-run")
+        self.assertEqual(logs_all.returncode, 0, logs_all.stderr)
+        self.assertEqual(logs_all.stdout.strip(), "LOGS eq-run")
+
+        stats_res = self.docker("stats", "--format=json", "eq-run")
+        self.assertEqual(stats_res.returncode, 0, stats_res.stderr)
+        self.assertEqual(stats_res.stdout.strip(), "STATS --format json eq-run")
+
+        restart_res = self.docker("restart", "--time=5", "eq-run")
+        self.assertEqual(restart_res.returncode, 0, restart_res.stderr)
+
+        export_res = self.docker("export", "--output=/tmp/out.tar", "eq-run")
+        self.assertEqual(export_res.returncode, 0, export_res.stderr)
+        self.assertEqual(export_res.stdout.strip(), "EXPORT -o /tmp/out.tar eq-run")
+
+        login_res = self.docker("login", "--username=alice", "--password-stdin", "ghcr.io")
+        self.assertEqual(login_res.returncode, 0, login_res.stderr)
+        self.assertEqual(
+            login_res.stdout.strip(),
+            "REGISTRY login --username alice --password-stdin ghcr.io",
+        )
+
+    def test_binary_image_save_streams_raw_bytes_without_utf8_decoding(self) -> None:
+        env = dict(self.env, FAKE_BINARY_SAVE="1")
+        result = subprocess.run(
+            [sys.executable, str(DOCKER), "save", "alpine:latest"],
+            env=env,
+            capture_output=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b"\x1f\x8b\x08\x00\xff\xfe")
+
+    def test_boolean_equals_false_flags_are_not_inverted(self) -> None:
+        prune_no_vol = self.docker("system", "prune", "--volumes=false", "--all=false")
+        self.assertEqual(prune_no_vol.returncode, 0, prune_no_vol.stderr)
+        self.assertNotIn("VOLUME prune", prune_no_vol.stdout)
+        self.assertNotIn("IMAGE-PRUNE --all", prune_no_vol.stdout)
+
+        prune_all = self.docker("system", "prune", "-a")
+        self.assertEqual(prune_all.returncode, 0, prune_all.stderr)
+        self.assertIn("IMAGE-PRUNE --all", prune_all.stdout)
+
+        prune_bad = self.docker("system", "prune", "--volumes=maybe")
+        self.assertEqual(prune_bad.returncode, 64)
+
+        run_res = self.docker(
+            "run",
+            "-d",
+            "--name=bool-false",
+            "--rm=false",
+            "--read-only=false",
+            "alpine:latest",
+            "sleep",
+            "30",
+        )
+        self.assertEqual(run_res.returncode, 0, run_res.stderr)
+        last_run = [c for c in self.container_calls() if c and c[0] == "run"][-1]
+        self.assertNotIn("--rm", last_run)
+        self.assertNotIn("--read-only", last_run)
+
+        logs_res = self.docker("logs", "--follow=false", "bool-false")
+        self.assertEqual(logs_res.returncode, 0, logs_res.stderr)
+        self.assertNotIn("--follow", logs_res.stdout)
+
+    def test_cpu_shares_short_flag_is_refused_on_run_and_build(self) -> None:
+        run_res = self.docker("run", "-c", "1024", "alpine:latest", "true")
+        self.assertEqual(run_res.returncode, 64)
+        self.assertIn("--cpu-shares", run_res.stderr)
+
+        build_res = self.docker("build", "-c", "1024", ".")
+        self.assertEqual(build_res.returncode, 64)
+        self.assertIn("--cpu-shares", build_res.stderr)
+
+    def test_parse_timestamp_handles_nanosecond_and_short_fractional_seconds(self) -> None:
+        sys.path.insert(0, str(ROOT / "src"))
+        from container_docker_shim.cli import _parse_timestamp
+
+        ns = _parse_timestamp("2026-01-02T03:04:05.123456789Z")
+        self.assertIsNotNone(ns)
+        assert ns is not None
+        self.assertEqual((ns.year, ns.month, ns.day, ns.microsecond), (2026, 1, 2, 123456))
+
+        short = _parse_timestamp("2026-01-02T03:04:05.5Z")
+        self.assertIsNotNone(short)
+        assert short is not None
+        self.assertEqual(short.microsecond, 500000)
+
+        five = _parse_timestamp("2026-01-02T03:04:05.12345+02:00")
+        self.assertIsNotNone(five)
+        assert five is not None
+        self.assertEqual(five.microsecond, 123450)
 
 
 if __name__ == "__main__":

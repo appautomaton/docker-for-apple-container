@@ -171,12 +171,19 @@ if a[:1] == ["exec"]:
     d = load()
     # skip exec opts, find container id then command
     i = 1
+    exec_user = None
     while i < len(a) and a[i].startswith("-"):
-        i += 2 if a[i] in ("-e","-w","--user","--env-file") else 1
+        if a[i] in ("--user", "-u") and i + 1 < len(a):
+            exec_user = a[i + 1]
+            i += 2
+        elif a[i] in ("-e", "-w", "--env-file"):
+            i += 2
+        else:
+            i += 1
     ident = a[i]; cmd = a[i+1:]
     if ident in os.environ.get("FAKE_NO_SHELL", "").split(","):
         print("no such executable: sh", file=sys.stderr); raise SystemExit(1)
-    d["exec_log"].append({"container": ident, "cmd": cmd})
+    d["exec_log"].append({"container": ident, "user": exec_user, "cmd": cmd})
     d["action_log"].append(["exec", ident, *cmd])
     save(d); raise SystemExit(0)
 
@@ -1024,6 +1031,95 @@ class ComposeE2ETests(unittest.TestCase):
         down = self.docker("compose", "down")
         self.assertEqual(down.returncode, 0, down.stderr)
         self.assertNotIn("demo-web-1", self.load_state()["containers"])
+
+    def test_etc_hosts_injection_runs_as_root_and_preserves_errors(self) -> None:
+        self.write_compose(
+            """
+            services:
+              web:
+                image: nginx:latest
+              db:
+                image: postgres:16
+            """
+        )
+        result = self.docker("compose", "up", "-d")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        state = self.load_state()
+        hosts_writes = [e for e in state["exec_log"] if "/etc/hosts" in " ".join(e["cmd"])]
+        self.assertEqual(len(hosts_writes), 2)
+        for entry in hosts_writes:
+            self.assertEqual(entry["user"], "0")
+
+        # Execute the real generated rewrite script against a temp file to verify
+        # both normal rewrites and error propagation (no truncation on mktemp
+        # failure and non-zero exit when /etc/hosts is not writable).
+        script = hosts_writes[0]["cmd"][2]
+        hosts_file = self.root / "fake-hosts"
+        hosts_file.write_text("127.0.0.1 localhost\n192.168.65.99 db\n")
+        rewritten_script = script.replace("/etc/hosts", str(hosts_file))
+        ok = subprocess.run(["/bin/sh", "-c", rewritten_script], capture_output=True, text=True)
+        self.assertEqual(ok.returncode, 0, ok.stderr)
+        content = hosts_file.read_text()
+        self.assertIn("127.0.0.1 localhost", content)
+        self.assertNotIn("192.168.65.99 db", content)
+        self.assertIn("host.docker.internal", content)
+
+        # Read-only hosts file must exit non-zero (not masked by rm -f).
+        hosts_file.chmod(0o444)
+        try:
+            ro = subprocess.run(["/bin/sh", "-c", rewritten_script], capture_output=True, text=True)
+            self.assertNotEqual(ro.returncode, 0)
+        finally:
+            hosts_file.chmod(0o644)
+
+        # Failing mktemp must abort before truncating /etc/hosts.
+        before = hosts_file.read_text()
+        fake_bin = self.root / "bad-mktemp-bin"
+        fake_bin.mkdir()
+        bad_mktemp = fake_bin / "mktemp"
+        bad_mktemp.write_text("#!/bin/sh\nexit 1\n")
+        bad_mktemp.chmod(0o755)
+        bad_tmp = subprocess.run(
+            ["/bin/sh", "-c", rewritten_script],
+            env={**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"},
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(bad_tmp.returncode, 0)
+        self.assertEqual(hosts_file.read_text(), before)
+
+    def test_boot_hosts_script_applies_only_on_first_boot(self) -> None:
+        from container_docker_shim.compose import _BOOT_HOSTS_SENTINEL, _boot_hosts_script
+
+        hosts_file = self.root / "boot-hosts"
+        sentinel = self.root / "boot-sentinel"
+        hosts_file.write_text("127.0.0.1 localhost\n")
+        script = (
+            _boot_hosts_script(["192.168.65.2 db"])
+            .replace("/etc/hosts", str(hosts_file))
+            .replace(_BOOT_HOSTS_SENTINEL, str(sentinel))
+        )
+
+        # First boot: writes initial dependency IP and marks sentinel.
+        first = subprocess.run(
+            ["/bin/sh", "-c", script, "sh", "true"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(first.returncode, 0, first.stderr)
+        self.assertIn("192.168.65.2 db", hosts_file.read_text())
+        self.assertTrue(sentinel.exists())
+
+        # Simulate Apple container regenerating /etc/hosts on stop+start:
+        # second boot must not re-inject the stale creation-time IP.
+        hosts_file.write_text("127.0.0.1 localhost\n")
+        second = subprocess.run(
+            ["/bin/sh", "-c", script, "sh", "true"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(second.returncode, 0, second.stderr)
+        self.assertEqual(hosts_file.read_text(), "127.0.0.1 localhost\n")
 
 
 if __name__ == "__main__":

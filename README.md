@@ -157,9 +157,9 @@ configuration, and root filesystem layers. Image-list templates support
   delegate to `container registry login/logout`. **Apple stores the
   credential. The shim keeps nothing.** Docker `-p/--password` is refused in
   favor of `--password-stdin`.
-- `docker system info` maps to `docker info`. `docker system prune [--volumes]`
-  runs Apple's `prune` + `image prune` + `network prune` (+ `volume prune`). It is
-  **non-interactive**: there is no confirmation prompt, and `-f`/`-a` are no-ops.
+- `docker system info` maps to `docker info`. `docker system prune [-a|--all] [--volumes]`
+  runs Apple's `prune` + `image prune` (with `--all` when requested) + `network prune` (+ `volume prune`). It is
+  **non-interactive**: there is no confirmation prompt, and `-f`/`--force` is a no-op.
 - `docker system df [--format json|table|yaml|toml]` maps directly to Apple's
   Docker-shaped disk-usage report. Go templates and Docker's verbose mode are
   refused because Apple has no faithful equivalent.

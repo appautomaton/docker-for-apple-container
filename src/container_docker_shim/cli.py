@@ -97,6 +97,25 @@ def _take_value(argv: list[str], index: int, opt: str) -> tuple[str, int]:
     return argv[index + 1], index + 2
 
 
+def _consume_value(
+    argv: list[str], index: int, opt: str, inline_value: str | None
+) -> tuple[str, int]:
+    if inline_value is not None:
+        return inline_value, index + 1
+    return _take_value(argv, index, opt)
+
+
+def _parse_bool_flag(opt: str, inline_value: str | None) -> bool:
+    if inline_value is None:
+        return True
+    lowered = inline_value.lower()
+    if lowered in ("1", "t", "true"):
+        return True
+    if lowered in ("0", "f", "false"):
+        return False
+    raise ShimError(f"invalid boolean value for {opt}: {inline_value}", 64)
+
+
 def _split_long(arg: str) -> tuple[str, str | None]:
     if arg.startswith("--") and "=" in arg:
         key, value = arg.split("=", 1)
@@ -139,12 +158,6 @@ def _tmpfs_path(value: str) -> str:
     path, options = value.split(":", 1)
     _debug(f"discarding Docker tmpfs options for {path}: {options}")
     return path
-
-
-def _parse_key_value(value: str) -> tuple[str, str]:
-    if "=" not in value:
-        return value, ""
-    return value.split("=", 1)
 
 
 def _is_go_template(value: str) -> bool:
@@ -284,9 +297,13 @@ def _normalize_published_ports(item: dict[str, Any]) -> dict[str, list[dict[str,
     for port in ports:
         if not isinstance(port, dict):
             continue
+        raw_host_port = port.get("hostPort")
+        raw_container_port = port.get("containerPort")
+        if raw_host_port is None or raw_container_port is None:
+            continue
         try:
-            host_port = int(port.get("hostPort"))
-            container_port = int(port.get("containerPort"))
+            host_port = int(raw_host_port)
+            container_port = int(raw_container_port)
             count = int(port.get("count") or 1)
         except (TypeError, ValueError):
             continue
@@ -544,12 +561,22 @@ def _split_image_reference(reference: str) -> tuple[str, str]:
     return without_digest, "latest"
 
 
+_FRAC_SECONDS_RE = re.compile(r"\.(\d+)")
+
+
 def _parse_timestamp(value: Any) -> datetime.datetime | None:
     raw = str(value or "").strip()
     if not raw or raw == DOCKER_ZERO_TIME:
         return None
+    normalized = raw.replace("Z", "+00:00")
+    # Python 3.9/3.10 fromisoformat() only accepts 0, 3, or 6 fractional digits.
+    normalized = _FRAC_SECONDS_RE.sub(
+        lambda match: "." + match.group(1)[:6].ljust(6, "0"),
+        normalized,
+        count=1,
+    )
     try:
-        parsed = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        parsed = datetime.datetime.fromisoformat(normalized)
     except ValueError:
         return None
     if parsed.tzinfo is None:
@@ -961,9 +988,7 @@ def cmd_image(argv: list[str]) -> int:
     if sub in ("ls", "list"):
         return cmd_image_list(argv[1:])
     if sub in ("pull", "rm", "tag", "push", "save", "load", "prune"):
-        result = _run_container_capture(["image", sub, *argv[1:]])
-        _print_completed(result)
-        return result.returncode
+        return _run_container_passthrough(["image", sub, *argv[1:]])
     return _unsupported("image " + sub)
 
 
@@ -1046,16 +1071,14 @@ def cmd_image_list(argv: list[str]) -> int:
         raw = argv[i]
         arg, value = _split_long(raw)
         if arg in ("-q", "--quiet"):
-            quiet = True
+            quiet = _parse_bool_flag(arg, value)
         elif arg == "--no-trunc":
-            no_trunc = True
+            no_trunc = _parse_bool_flag(arg, value)
         elif arg == "--digests":
-            show_digests = True
+            show_digests = _parse_bool_flag(arg, value)
         elif arg == "--format":
-            fmt = value
-            if fmt is None:
-                fmt, i = _take_value(argv, i, "--format")
-                continue
+            fmt, i = _consume_value(argv, i, "--format", value)
+            continue
         elif raw.startswith("-"):
             return _die(f"unsupported image list option: {raw}", 64)
         else:
@@ -1125,22 +1148,18 @@ def cmd_ps(argv: list[str]) -> int:
     while i < len(argv):
         arg, value = _split_long(argv[i])
         if arg in ("-a", "--all"):
-            all_containers = True
+            all_containers = _parse_bool_flag(arg, value)
         elif arg in ("-q", "--quiet"):
-            quiet = True
+            quiet = _parse_bool_flag(arg, value)
         elif arg == "--no-trunc":
-            pass
+            _parse_bool_flag(arg, value)
         elif arg in ("--filter", "-f"):
-            if value is None:
-                value, i = _take_value(argv, i, arg)
-                filters.append(value)
-                continue
-            filters.append(value)
+            filt_value, i = _consume_value(argv, i, arg, value)
+            filters.append(filt_value)
+            continue
         elif arg == "--format":
-            fmt = value
-            if fmt is None:
-                fmt, i = _take_value(argv, i, arg)
-                continue
+            fmt, i = _consume_value(argv, i, arg, value)
+            continue
         else:
             return _die(f"unsupported ps option: {argv[i]}", 64)
         i += 1
@@ -1318,7 +1337,7 @@ def cmd_port(argv: list[str]) -> int:
 
 def _parse_run_options(
     argv: list[str],
-) -> tuple[list[str], str | None, list[str], bool, str | None]:
+) -> tuple[list[str], str, list[str], bool, str | None]:
     """Translate Docker `run`/`create` flags into Apple container flags.
 
     Returns (opts, image, command, detach, name). `opts` never contains `-d`;
@@ -1368,102 +1387,82 @@ def _parse_run_options(
 
         arg, inline_value = _split_long(current)
 
-        if current in ("-d", "--detach"):
-            detach = True
-        elif current in ("-i", "--interactive"):
-            opts.append("-i")
-        elif current in ("-t", "--tty"):
-            opts.append("-t")
+        if arg in ("-d", "--detach"):
+            detach = _parse_bool_flag(arg, inline_value)
+        elif arg in ("-i", "--interactive"):
+            if _parse_bool_flag(arg, inline_value):
+                opts.append("-i")
+        elif arg in ("-t", "--tty"):
+            if _parse_bool_flag(arg, inline_value):
+                opts.append("-t")
         elif current in ("-it", "-ti"):
             opts.extend(["-i", "-t"])
         elif arg == "--name":
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, "--name")
+            value, i = _consume_value(argv, i, "--name", inline_value)
             name = value
             opts.extend(["--name", value])
             continue
         elif arg in ("--label", "-l"):
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(["--label", value])
             continue
         elif arg in ("--workdir", "--cwd", "-w"):
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(["-w", value])
             continue
         elif arg in ("--env", "-e"):
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(["-e", value])
             continue
         elif arg in ("--volume", "-v"):
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(_translate_volume(value))
             continue
         elif arg == "--mount":
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(["--mount", value])
             continue
         elif arg == "--tmpfs":
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(["--tmpfs", _tmpfs_path(value)])
             continue
         elif arg in ("--memory", "-m"):
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(["--memory", _normalize_memory(value)])
             continue
         elif arg == "--cpus":
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(["--cpus", _normalize_cpus(value)])
             continue
+        elif arg in ("-c", "--cpu-shares"):
+            raise ShimError(
+                "unsupported docker run option for Apple container: "
+                "-c/--cpu-shares (use --cpus for vCPU count)",
+                64,
+            )
         elif arg in ("--user", "-u"):
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(["--user", value])
             continue
         elif arg == "--network":
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             if value == "none":
                 raise ShimError("Docker --network=none has no verified Apple container equivalent; refusing unsafe translation", 64)
             opts.extend(["--network", value])
             continue
         elif arg in ("--security-opt", "--pids-limit", "--storage-opt"):
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             _debug(f"accepted no-op run option {arg}={value}")
             continue
         elif arg in unsupported_apple_options:
             raise ShimError(f"unsupported docker run option for Apple container: {current}", 64)
-        elif arg in value_options or arg in ("-p", "-c"):
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
-            if arg == "-c":
-                opts.extend(["--cpus", _normalize_cpus(value)])
-                continue
+        elif arg in value_options or arg == "-p":
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend([arg, value])
             continue
         elif arg in bool_options:
-            opts.append(arg)
+            if _parse_bool_flag(arg, inline_value):
+                opts.append(arg)
         else:
             raise ShimError(f"unsupported docker run option: {current}", 64)
         i += 1
@@ -1539,44 +1538,40 @@ def cmd_build(argv: list[str]) -> int:
 
         arg, inline_value = _split_long(current)
         if arg in ("--tag", "-t"):
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(["--tag", value])
             continue
         if arg in ("--file", "-f"):
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(["--file", value])
             continue
         if arg in ("--memory", "-m"):
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(["--memory", _normalize_memory(value)])
             continue
-        if arg in ("--cpus", "-c"):
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+        if arg == "--cpus":
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(["--cpus", _normalize_cpus(value)])
             continue
+        if arg in ("-c", "--cpu-shares"):
+            return _die(
+                "unsupported docker build option for Apple container: "
+                "-c/--cpu-shares (use --cpus for vCPU count)",
+                64,
+            )
         if arg in ("--output", "-o"):
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend(["--output", value])
             continue
         if arg in value_options:
-            value = inline_value
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, inline_value)
             opts.extend([arg, value])
             continue
         if arg in bool_options or arg == "-q":
-            opts.append("--quiet" if arg == "-q" else arg)
+            if _parse_bool_flag(arg, inline_value):
+                opts.append("--quiet" if arg == "-q" else arg)
         elif arg in {"--rm", "--force-rm"}:
+            _parse_bool_flag(arg, inline_value)
             _debug(f"accepted no-op build option {arg}")
         elif arg in {
             "--add-host",
@@ -1619,18 +1614,19 @@ def cmd_start(argv: list[str]) -> int:
     attach = False
     interactive = False
     ids: list[str] = []
-    for arg in argv:
+    for raw in argv:
+        arg, value = _split_long(raw)
         if arg in ("-a", "--attach"):
-            attach = True
+            attach = _parse_bool_flag(arg, value)
         elif arg in ("-i", "--interactive"):
-            interactive = True
-        elif arg in ("-ai", "-ia"):
+            interactive = _parse_bool_flag(arg, value)
+        elif raw in ("-ai", "-ia"):
             attach = True
             interactive = True
-        elif arg.startswith("-"):
-            return _die(f"unsupported start option: {arg}", 64)
+        elif raw.startswith("-"):
+            return _die(f"unsupported start option: {raw}", 64)
         else:
-            ids.append(arg)
+            ids.append(raw)
     if not ids:
         return _die("start requires at least one container", 64)
     if (attach or interactive) and len(ids) != 1:
@@ -1707,13 +1703,14 @@ def cmd_stop(argv: list[str]) -> int:
 def cmd_rm(argv: list[str]) -> int:
     force = False
     ids: list[str] = []
-    for arg in argv:
+    for raw in argv:
+        arg, value = _split_long(raw)
         if arg in ("-f", "--force"):
-            force = True
-        elif arg.startswith("-"):
-            return _die(f"unsupported rm option: {arg}", 64)
+            force = _parse_bool_flag(arg, value)
+        elif raw.startswith("-"):
+            return _die(f"unsupported rm option: {raw}", 64)
         else:
-            ids.append(arg)
+            ids.append(raw)
     if not ids:
         return _die("rm requires at least one container", 64)
 
@@ -1746,43 +1743,34 @@ def cmd_exec(argv: list[str]) -> int:
             command = argv[i + 1:]
             break
         arg, value = _split_long(current)
-        if current in ("-d", "--detach"):
-            opts.append("--detach")
-        elif current in ("-i", "--interactive"):
-            interactive = True
-            opts.append("-i")
-        elif current in ("-t", "--tty"):
-            opts.append("-t")
+        if arg in ("-d", "--detach"):
+            if _parse_bool_flag(arg, value):
+                opts.append("--detach")
+        elif arg in ("-i", "--interactive"):
+            if _parse_bool_flag(arg, value):
+                interactive = True
+                opts.append("-i")
+        elif arg in ("-t", "--tty"):
+            if _parse_bool_flag(arg, value):
+                opts.append("-t")
         elif current in ("-it", "-ti"):
             interactive = True
             opts.extend(["-i", "-t"])
         elif arg in ("--env", "-e"):
-            if value is None:
-                value, i = _take_value(argv, i, arg)
-            else:
-                i += 1
-            opts.extend(["-e", value])
+            val, i = _consume_value(argv, i, arg, value)
+            opts.extend(["-e", val])
             continue
         elif arg == "--env-file":
-            if value is None:
-                value, i = _take_value(argv, i, arg)
-            else:
-                i += 1
-            opts.extend(["--env-file", value])
+            val, i = _consume_value(argv, i, arg, value)
+            opts.extend(["--env-file", val])
             continue
         elif arg in ("--user", "-u"):
-            if value is None:
-                value, i = _take_value(argv, i, arg)
-            else:
-                i += 1
-            opts.extend(["--user", value])
+            val, i = _consume_value(argv, i, arg, value)
+            opts.extend(["--user", val])
             continue
         elif arg in ("--workdir", "-w"):
-            if value is None:
-                value, i = _take_value(argv, i, arg)
-            else:
-                i += 1
-            opts.extend(["-w", value])
+            val, i = _consume_value(argv, i, arg, value)
+            opts.extend(["-w", val])
             continue
         else:
             return _die(f"unsupported exec option: {current}", 64)
@@ -1826,16 +1814,17 @@ def cmd_logs(argv: list[str]) -> int:
     while i < len(argv):
         arg, value = _split_long(argv[i])
         if arg in ("-f", "--follow"):
-            opts.append("--follow")
+            if _parse_bool_flag(arg, value):
+                opts.append("--follow")
         elif arg in ("-n", "--tail"):
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, value)
             # Docker's default `--tail all` maps to Apple's "omit -n" (print all).
             if value != "all":
                 opts.extend(["-n", value])
             continue
         elif arg == "--boot":
-            opts.append("--boot")
+            if _parse_bool_flag(arg, value):
+                opts.append("--boot")
         elif argv[i].startswith("-"):
             return _die(f"unsupported docker logs option for Apple container: {argv[i]}", 64)
         else:
@@ -1853,10 +1842,10 @@ def cmd_stats(argv: list[str]) -> int:
     while i < len(argv):
         arg, value = _split_long(argv[i])
         if arg == "--no-stream":
-            opts.append("--no-stream")
+            if _parse_bool_flag(arg, value):
+                opts.append("--no-stream")
         elif arg == "--format":
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, value)
             if _is_go_template(value):
                 return _die(
                     "docker stats Go-template --format is unsupported by Apple "
@@ -1893,9 +1882,7 @@ def cmd_restart(argv: list[str]) -> int:
     while i < len(argv):
         arg, value = _split_long(argv[i])
         if arg in ("-t", "--time", "--timeout"):
-            if value is None:
-                value, i = _take_value(argv, i, arg)
-            timeout = value
+            timeout, i = _consume_value(argv, i, arg, value)
             continue
         elif argv[i].startswith("-"):
             return _die(f"unsupported restart option: {argv[i]}", 64)
@@ -1936,9 +1923,7 @@ def cmd_export(argv: list[str]) -> int:
     while i < len(argv):
         arg, value = _split_long(argv[i])
         if arg in ("-o", "--output"):
-            if value is None:
-                value, i = _take_value(argv, i, arg)
-            output = value
+            output, i = _consume_value(argv, i, arg, value)
             continue
         elif argv[i].startswith("-"):
             return _die(f"unsupported docker export option for Apple container: {argv[i]}", 64)
@@ -1961,12 +1946,12 @@ def cmd_login(argv: list[str]) -> int:
     while i < len(argv):
         arg, value = _split_long(argv[i])
         if arg in ("-u", "--username"):
-            if value is None:
-                value, i = _take_value(argv, i, arg)
+            value, i = _consume_value(argv, i, arg, value)
             opts.extend(["--username", value])
             continue
         elif arg == "--password-stdin":
-            opts.append("--password-stdin")
+            if _parse_bool_flag(arg, value):
+                opts.append("--password-stdin")
         elif arg in ("-p", "--password"):
             return _die("docker login -p/--password is unsupported; use --password-stdin", 64)
         elif argv[i].startswith("-"):
@@ -2009,9 +1994,7 @@ def cmd_family(family: str, argv: list[str]) -> int:
                         "container; --format accepts json|table|yaml|toml",
                         64,
                     )
-    result = _run_container_capture([family, sub, *rest])
-    _print_completed(result)
-    return result.returncode
+    return _run_container_passthrough([family, sub, *rest])
 
 
 def cmd_system(argv: list[str]) -> int:
@@ -2053,8 +2036,9 @@ def cmd_system_df(argv: list[str]) -> int:
 
 def cmd_container_prune(argv: list[str]) -> int:
     for arg in argv:
-        key, _ = _split_long(arg)
+        key, inline_value = _split_long(arg)
         if key in ("-f", "--force"):
+            _parse_bool_flag(key, inline_value)
             continue  # Apple prune is already non-interactive
         if key == "--filter":
             return _die("docker container prune filters are unsupported", 64)
@@ -2066,19 +2050,24 @@ def cmd_container_prune(argv: list[str]) -> int:
 
 def cmd_system_prune(argv: list[str]) -> int:
     prune_volumes = False
+    prune_all_images = False
     for arg in argv:
-        key, _ = _split_long(arg)
+        key, inline_value = _split_long(arg)
         if key == "--volumes":
-            prune_volumes = True
-        elif key in ("-f", "--force", "-a", "--all"):
-            continue  # Apple prune never prompts and has no dangling/all toggle
+            prune_volumes = _parse_bool_flag(key, inline_value)
+        elif key in ("-a", "--all"):
+            prune_all_images = _parse_bool_flag(key, inline_value)
+        elif key in ("-f", "--force"):
+            _parse_bool_flag(key, inline_value)
+            continue  # Apple prune never prompts
         elif arg.startswith("-"):
             return _die(f"unsupported docker system prune option: {arg}", 64)
         else:
             return _die(f"system prune takes no positional arguments: {arg}", 64)
 
     # Map to Apple's per-resource prune subcommands. Non-interactive by nature.
-    steps = [["prune"], ["image", "prune"], ["network", "prune"]]
+    image_prune = ["image", "prune", "--all"] if prune_all_images else ["image", "prune"]
+    steps = [["prune"], image_prune, ["network", "prune"]]
     if prune_volumes:
         steps.append(["volume", "prune"])
     rc = 0
@@ -2091,9 +2080,7 @@ def cmd_system_prune(argv: list[str]) -> int:
 
 
 def cmd_proxy(container_args: list[str]) -> int:
-    result = _run_container_capture(container_args)
-    _print_completed(result)
-    return result.returncode
+    return _run_container_passthrough(container_args)
 
 
 def print_help() -> None:
