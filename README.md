@@ -207,11 +207,17 @@ when available, then fall back to stable service-name order from labels.
 - **Project name** resolves like Docker: `-p NAME` → `COMPOSE_PROJECT_NAME` →
   the file's `name:` → the directory basename.
 - **Common runtime verbs remain stateless.** `exec` resolves one service to its
-  labeled container and defaults to Compose's interactive TTY behavior (`-T`
-  disables the TTY). `start` runs dependencies first; `stop` and `rm` run in
-  reverse order; `restart` stops in reverse and starts forward. Without a file,
-  service-name sorting supplies a deterministic order. `rm` never prompts;
-  `-f` is accepted, and `-s/--stop` stops running services before removal.
+  labeled container, defaults to interactive mode, and allocates a TTY only
+  when both stdin and stdout are TTYs (`-T` disables the TTY). `start` runs
+  dependencies first; `down`, `stop`, and `rm` run in reverse dependency order;
+  `restart` stops in reverse and starts forward. Without a file, service-name
+  sorting supplies a deterministic order. `rm` never prompts; `-f` is accepted,
+  and `-s/--stop` stops running services before removal.
+- **Environment precedence.** Project-level `--env-file` (or `.env`) feeds
+  YAML interpolation, with shell environment taking precedence. Per-service
+  `env_file` entries (string or `{path, required}`) load in declaration order
+  and are overridden by `environment:` on top; bare/null keys inherit from the
+  host environment without emitting empty values.
 - **Pull uses declared images.** `compose pull [SERVICE...]` reads the file and
   forwards each selected service image to Apple's image pull. Build-only
   services are skipped with a clear warning instead of being built implicitly.
@@ -254,24 +260,40 @@ when available, then fall back to stable service-name order from labels.
   Bare `docker run` is left alone, since injecting into a possibly short-lived
   container would race its exit (Apple has no `--add-host` flag to set it at
   creation, so it must be done via a post-start `exec`).
-- **Named volumes** map onto Apple-native volumes (`container volume create`),
-  scoped as `<project>_<volume>`. Host-path mounts become bind mounts, with
-  relative paths resolved against the compose file's directory.
-- **Teardown is self-coherent.** `down` removes the project's containers (found
-  by label), then removes the network (and with `-v`, the volumes) **only if the
-  shim created them** (verified via the project label), never external ones.
-- **`up` is idempotent**: it removes the project's previous containers before
-  recreating, so re-running never accumulates duplicates.
-- **YAML** is parsed by a small dependency-free subset parser (block maps and
-  sequences, flow collections, quoted scalars, comments, and `${VAR:-default}`
-  interpolation). Anchors, multi-document streams, and `|`/`>` block scalars are
-  out of scope.
+- **Networks and volumes** honor `external: true`, `external: {name: ...}`, and
+  custom `name:`. External resources must already exist (verified via inspect,
+  never created or labeled); non-external ones default to `<project>_<name>`
+  (or their custom `name:`) with the project label. An implicit
+  `<project>_default` network is created only when at least one selected
+  service omits `networks:`. Named volumes mount via Apple `--mount
+  type=volume,...` (supporting `read_only`), host-path mounts become bind
+  mounts relative to the compose directory, and long-syntax `bind`, `volume`,
+  and `tmpfs` entries are supported.
+- **Teardown is self-coherent.** `down` removes the project's containers in
+  reverse dependency order (found by label), then removes networks (and with
+  `-v`, volumes) **only if the shim created them** (verified via the project
+  label), never external ones.
+- **`up` is idempotent and preflighted**: specs, env files, external resources,
+  and image builds are validated before existing containers are removed, so
+  failed preflights or builds leave running containers untouched.
+- **YAML 1.2 subset** is parsed by a dependency-free parser (block maps and
+  sequences, flow collections, escaped quoted scalars, comments, and full
+  `${VAR:-default}` / `${VAR-default}` / `${VAR:?msg}` / `${VAR?msg}` /
+  `${VAR:+alt}` / `${VAR+alt}` nested interpolation). YAML 1.2 booleans and
+  numbers are strict (`yes`/`no`/`on`/`off` and leading-zero tokens stay
+  strings). Unsupported YAML constructs (anchors, aliases, merge keys `<<`,
+  multi-document streams `---`/`...`, tab indentation, and `|`/`>` block
+  scalars) fail loudly with exit 64 instead of being misparsed.
 
-Compose keys with no Apple equivalent (the service-level `restart` policy,
-`healthcheck`, `privileged`, `hostname`, `secrets`, `configs`, `deploy`
-replicas, `extra_hosts`, network aliases, and `depends_on` conditions beyond
-`service_started`) are parsed but ignored, with a one-line warning per service
-so behavior is never silently misrepresented.
+Known Compose keys with no Apple equivalent (`restart`, `healthcheck`,
+`privileged`, `hostname`, `secrets`, `configs`, `deploy.replicas`,
+`extra_hosts`, `devices`, `sysctls`, `logging`, `expose`, `stop_signal`,
+`stop_grace_period`, `domainname`, `mac_address`, `security_opt`, `pids_limit`,
+`mem_reservation`, network aliases, and `depends_on` conditions beyond
+`service_started`) are parsed and ignored with a one-line warning per service.
+Unsupported structural options (`include`, `network_mode`, `profiles`, multiple
+`-f`/`--file` flags, empty/range ports, anonymous volumes, and unknown typos)
+fail explicitly with exit 64.
 `compose run`, scaling, health-gated dependencies, network aliases, and
 anonymous-volume removal remain intentionally out of scope.
 

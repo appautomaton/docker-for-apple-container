@@ -76,6 +76,13 @@ if a[:1] == ["run"]:
     dns = []
     dns_search = []
     dns_opt = []
+    env_vars = []
+    mounts = []
+    ulimits = []
+    shm_size = None
+    tmpfs = []
+    ports = []
+    flags = []
     image = None
     cmd = []
     entry = None
@@ -89,6 +96,7 @@ if a[:1] == ["run"]:
         arg = a[i]
         key = arg.split("=",1)[0] if arg.startswith("--") else arg
         if key in boolean:
+            flags.append(key)
             i += 1; continue
         if key in value:
             v, i = take(a, i)
@@ -99,6 +107,12 @@ if a[:1] == ["run"]:
             elif key == "--dns": dns.append(v)
             elif key == "--dns-search": dns_search.append(v)
             elif key == "--dns-option": dns_opt.append(v)
+            elif key in ("-e", "--env"): env_vars.append(v)
+            elif key in ("--mount", "-v"): mounts.append((key, v))
+            elif key == "--ulimit": ulimits.append(v)
+            elif key == "--shm-size": shm_size = v
+            elif key == "--tmpfs": tmpfs.append(v)
+            elif key in ("-p", "--publish"): ports.append(v)
             elif key == "--entrypoint": entry = v
             continue
         image = arg; cmd = a[i+1:]; break
@@ -119,6 +133,9 @@ if a[:1] == ["run"]:
         "id": name, "name": name, "image": image or "",
         "labels": labels, "networks": networks, "dns": dns,
         "dns_search": dns_search, "dns_opt": dns_opt,
+        "env": env_vars, "mounts": mounts, "ulimits": ulimits,
+        "shm_size": shm_size, "tmpfs": tmpfs, "ports": ports,
+        "flags": flags,
         "entrypoint": entry, "cmd": cmd,
         "configuration": {"id": name, "labels": labels,
                           "image": {"reference": image or ""}},
@@ -126,7 +143,19 @@ if a[:1] == ["run"]:
     }
     save(d); print(name); raise SystemExit(0)
 
+if a[:1] == ["build"]:
+    d = load()
+    d.setdefault("build_log", []).append(a[1:])
+    d["action_log"].append(["build", *a[1:]])
+    save(d)
+    if os.environ.get("FAKE_BUILD_FAIL") == "1":
+        print("fake build failed", file=sys.stderr); raise SystemExit(1)
+    print("BUILT"); raise SystemExit(0)
+
 if a[:2] == ["image", "inspect"]:
+    missing = [x for x in os.environ.get("FAKE_MISSING_IMAGES", "").split(",") if x]
+    if a[-1] in missing:
+        print("no such image", file=sys.stderr); raise SystemExit(1)
     print(json.dumps([{"configuration": {"name": a[-1]}, "variants": [
         {"platform": {"os": "linux", "architecture": "arm64"},
          "config": {"config": {"Entrypoint": ["/entry"], "Cmd": ["serve"]}}}]}]))
@@ -163,7 +192,10 @@ if a[:1] == ["start"]:
     save(d); print(ident); raise SystemExit(0)
 
 if a[:1] == ["rm"]:
-    d = load(); ident = a[-1]; d["containers"].pop(ident, None)
+    d = load(); ident = a[-1]
+    if os.environ.get("FAKE_RM_FAIL") == ident:
+        print("fake rm failed", file=sys.stderr); raise SystemExit(1)
+    d["containers"].pop(ident, None)
     d["action_log"].append(["rm", ident])
     save(d); print(ident); raise SystemExit(0)
 
@@ -172,6 +204,7 @@ if a[:1] == ["exec"]:
     # skip exec opts, find container id then command
     i = 1
     exec_user = None
+    exec_flags = []
     while i < len(a) and a[i].startswith("-"):
         if a[i] in ("--user", "-u") and i + 1 < len(a):
             exec_user = a[i + 1]
@@ -179,11 +212,12 @@ if a[:1] == ["exec"]:
         elif a[i] in ("-e", "-w", "--env-file"):
             i += 2
         else:
+            exec_flags.append(a[i])
             i += 1
     ident = a[i]; cmd = a[i+1:]
     if ident in os.environ.get("FAKE_NO_SHELL", "").split(","):
         print("no such executable: sh", file=sys.stderr); raise SystemExit(1)
-    d["exec_log"].append({"container": ident, "user": exec_user, "cmd": cmd})
+    d["exec_log"].append({"container": ident, "user": exec_user, "flags": exec_flags, "cmd": cmd})
     d["action_log"].append(["exec", ident, *cmd])
     save(d); raise SystemExit(0)
 
@@ -200,17 +234,23 @@ if a[:1] in (["cp"], ["copy"]):
     raise SystemExit(0)
 
 if a[:1] == ["logs"]:
+    if "--follow" in a and os.environ.get("FAKE_LOGS_STREAM") == "1":
+        import time
+        name = a[-1]
+        print("line from " + name, flush=True)
+        time.sleep(30)
+        raise SystemExit(0)
     print("LOGS " + " ".join(x for x in a[1:] if not x.startswith("-")))
     raise SystemExit(0)
 
 if a[:2] == ["network", "create"]:
-    d = load(); labels = {}; name = None; i = 2
+    d = load(); labels = {}; internal = False; name = None; i = 2
     while i < len(a):
         if a[i] == "--label":
             v, i = take(a, i); k,_,val = v.partition("="); labels[k]=val; continue
-        if a[i] == "--internal": i += 1; continue
+        if a[i] == "--internal": internal = True; i += 1; continue
         name = a[i]; i += 1
-    d["networks"][name] = {"configuration": {"name": name, "labels": labels}, "id": name}
+    d["networks"][name] = {"configuration": {"name": name, "labels": labels, "internal": internal}, "id": name}
     save(d); print(name); raise SystemExit(0)
 
 if a[:2] == ["network", "inspect"]:
@@ -304,6 +344,144 @@ class ParserTests(unittest.TestCase):
         )
         self.assertEqual(doc["services"]["a"]["ulimits"], ["nofile=1024"])
 
+    def test_quotes_escapes_and_comments(self) -> None:
+        doc = compose.parse_yaml(
+            'a: "a \\"b\\" # keep"\n'
+            "b: 'it''s # keep'\n"
+            "c: don't fail # trailing comment\n"
+            'd: {"a":"b # keep","c":1,"url":"https://x:80"}\n'
+            "e: {'a':1}\n"
+            'f: "line1\\n\\t\\/\\\\\\a\\b\\v\\f\\r\\e\\ \\0\\x41\\u0042\\U0001F600"\n'
+            'g: "literal\\\ttab"\n'
+        )
+        self.assertEqual(doc["a"], 'a "b" # keep')
+        self.assertEqual(doc["b"], "it's # keep")
+        self.assertEqual(doc["c"], "don't fail")
+        self.assertEqual(doc["d"], {"a": "b # keep", "c": 1, "url": "https://x:80"})
+        self.assertEqual(doc["e"], {"a": 1})
+        self.assertEqual(doc["f"], "line1\n\t/\\\a\b\v\f\r\x1b \0AB\U0001F600")
+        self.assertEqual(doc["g"], "literal\ttab")
+
+    def test_literal_tab_in_value_preserved_and_tab_indent_rejected(self) -> None:
+        doc = compose.parse_yaml('a: "x\ty"\nb: p\tq\n')
+        self.assertEqual(doc["a"], "x\ty")
+        self.assertEqual(doc["b"], "p\tq")
+        with self.assertRaises(compose.ShimError) as ctx:
+            compose.parse_yaml("services:\n\tweb:\n\t\timage: nginx\n")
+        self.assertEqual(ctx.exception.code, 64)
+
+    def test_yaml12_strict_booleans_nulls_and_numbers(self) -> None:
+        doc = compose.parse_yaml(
+            textwrap.dedent(
+                """
+                b1: true
+                b2: True
+                b3: TRUE
+                b4: false
+                b5: False
+                b6: FALSE
+                s1: yes
+                s2: no
+                s3: on
+                s4: off
+                n1: null
+                n2: Null
+                n3: NULL
+                n4: ~
+                i1: 0
+                i2: -42
+                i3: +7
+                f1: 1.5
+                f2: 1e5
+                str_u: 1_000
+                str_z1: 0123
+                str_z2: 0755
+                str_z3: 00
+                str_inf: inf
+                str_nan: nan
+                """
+            )
+        )
+        self.assertIs(doc["b1"], True)
+        self.assertIs(doc["b2"], True)
+        self.assertIs(doc["b3"], True)
+        self.assertIs(doc["b4"], False)
+        self.assertIs(doc["b5"], False)
+        self.assertIs(doc["b6"], False)
+        self.assertEqual((doc["s1"], doc["s2"], doc["s3"], doc["s4"]), ("yes", "no", "on", "off"))
+        self.assertEqual((doc["n1"], doc["n2"], doc["n3"], doc["n4"]), (None, None, None, None))
+        self.assertEqual((doc["i1"], doc["i2"], doc["i3"]), (0, -42, 7))
+        self.assertEqual((doc["f1"], doc["f2"]), (1.5, 1e5))
+        self.assertEqual(doc["str_u"], "1_000")
+        self.assertEqual(doc["str_z1"], "0123")
+        self.assertEqual(doc["str_z2"], "0755")
+        self.assertEqual(doc["str_z3"], "00")
+        self.assertEqual(doc["str_inf"], "inf")
+        self.assertEqual(doc["str_nan"], "nan")
+
+    def test_flow_validation_and_trailing_comma(self) -> None:
+        doc = compose.parse_yaml("a: [1, 2,]\nb: {x: 1, y: [2, 3],}\n")
+        self.assertEqual(doc, {"a": [1, 2], "b": {"x": 1, "y": [2, 3]}})
+
+        bad_inputs = [
+            "a: [1, , 2]\n",
+            "a: [, 1]\n",
+            "a: [1, 2}\n",
+            "a: [1, 2\n",
+            "a: [1, 2] trailing\n",
+            "a: {missing_colon}\n",
+            'a: "unclosed\n',
+            "a: 'unclosed\n",
+            'a: "ok" trailing\n',
+            'a: "\\z"\n',
+            'a: "\\u12"\n',
+            'a: "\\"\n',
+        ]
+        for snippet in bad_inputs:
+            with self.subTest(snippet=snippet):
+                with self.assertRaises(compose.ShimError) as ctx:
+                    compose.parse_yaml(snippet)
+                self.assertEqual(ctx.exception.code, 64)
+
+    def test_unsupported_yaml_constructs_rejected(self) -> None:
+        self.assertEqual(compose.parse_yaml("---\na: 1\n"), {"a": 1})
+        unsupported = [
+            "---\na: 1\n---\nb: 2\n",
+            "a: 1\n...\n",
+            "a: |\n  hello\n",
+            "a: >-\n  hello\n",
+            "a: |2-\n  hello\n",
+            "a: &anchor\n  k: v\n",
+            "a: *alias\n",
+            "a:\n  <<: *base\n",
+            "&k: v\n",
+        ]
+        for snippet in unsupported:
+            with self.subTest(snippet=snippet):
+                with self.assertRaises(compose.ShimError) as ctx:
+                    compose.parse_yaml(snippet)
+                self.assertEqual(ctx.exception.code, 64)
+
+    def test_seq_of_maps_indent_and_misaligned_continuation(self) -> None:
+        doc = compose.parse_yaml(
+            "items:\n"
+            "  -   type: bind\n"
+            "      source: ./a\n"
+            "      target: /a\n"
+        )
+        self.assertEqual(
+            doc["items"],
+            [{"type": "bind", "source": "./a", "target": "/a"}],
+        )
+        # Misaligned continuation line must fail with exit 64, not drop silently.
+        with self.assertRaises(compose.ShimError) as ctx:
+            compose.parse_yaml("items:\n  - type: bind\n   source: ./a\n")
+        self.assertEqual(ctx.exception.code, 64)
+        # Tab after dash with continuation lines must fail with exit 64.
+        with self.assertRaises(compose.ShimError) as ctx:
+            compose.parse_yaml("items:\n  -\ttype: bind\n    source: ./a\n")
+        self.assertEqual(ctx.exception.code, 64)
+
 
 class InterpolationTests(unittest.TestCase):
     def test_default_value(self) -> None:
@@ -319,6 +497,56 @@ class InterpolationTests(unittest.TestCase):
 
     def test_bare_var(self) -> None:
         self.assertEqual(compose._interpolate_str("$HOME/x", {"HOME": "/root"}), "/root/x")
+        self.assertEqual(compose._interpolate_str("$100 $1FOO $_OK $FOO_1", {"_OK": "a", "FOO_1": "b"}), "$100 $1FOO a b")
+
+    def test_nested_operators_empty_vs_unset_and_lazy(self) -> None:
+        # Nested defaults and escaped $$ inside braces
+        self.assertEqual(compose._interpolate_str("${A:-${B:-fallback}}", {}), "fallback")
+        self.assertEqual(compose._interpolate_str("${A:-${B:-fallback}}", {"B": "bee"}), "bee")
+        self.assertEqual(compose._interpolate_str("${A:-$$5}", {}), "$5")
+        # Exact empty vs unset semantics for :-, -, :?, ?, :+, +
+        self.assertEqual(compose._interpolate_str("${X:-d}", {"X": ""}), "d")
+        self.assertEqual(compose._interpolate_str("${X-d}", {"X": ""}), "")
+        self.assertEqual(compose._interpolate_str("${X-d}", {}), "d")
+        with self.assertRaises(compose.ShimError) as ctx:
+            compose._interpolate_str("${X:?err}", {"X": ""})
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertEqual(compose._interpolate_str("${X?err}", {"X": ""}), "")
+        with self.assertRaises(compose.ShimError) as ctx:
+            compose._interpolate_str("${X?err}", {})
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertEqual(compose._interpolate_str("${X:+alt}", {"X": ""}), "")
+        self.assertEqual(compose._interpolate_str("${X:+alt}", {"X": "v"}), "alt")
+        self.assertEqual(compose._interpolate_str("${X+alt}", {"X": ""}), "alt")
+        self.assertEqual(compose._interpolate_str("${X+alt}", {}), "")
+        # Lazy evaluation: unused branch must not fail
+        self.assertEqual(compose._interpolate_str("${X:-${MISSING:?boom}}", {"X": "ok"}), "ok")
+        self.assertEqual(compose._interpolate_str("${X:+${MISSING:?boom}}", {}), "")
+
+    def test_invalid_interpolation_syntax_raises_64(self) -> None:
+        for expr in ("${UNCLOSED", "${}", "${1BAD}", "${X!bad}", "${X:bad}"):
+            with self.subTest(expr=expr):
+                with self.assertRaises(compose.ShimError) as ctx:
+                    compose._interpolate_str(expr, {})
+                self.assertEqual(ctx.exception.code, 64)
+
+    def test_as_bool(self) -> None:
+        for val, expected in (
+            (True, True),
+            (False, False),
+            (None, False),
+            ("true", True),
+            ("True", True),
+            ("TRUE", True),
+            ("false", False),
+            ("False", False),
+            ("FALSE", False),
+        ):
+            self.assertIs(compose._as_bool(val, field="test"), expected)
+        for bad in ("yes", "no", "1", 1, "maybe"):
+            with self.assertRaises(compose.ShimError) as ctx:
+                compose._as_bool(bad, field="test")
+            self.assertEqual(ctx.exception.code, 64)
 
 
 class TopoSortTests(unittest.TestCase):
@@ -386,6 +614,151 @@ class TranslationTests(unittest.TestCase):
     def test_command_list_passthrough(self) -> None:
         self.assertEqual(compose._command_list(["redis-server", "--port", "6379"]),
                          ["redis-server", "--port", "6379"])
+
+    def test_compose_module_has_no_circular_import_on_cli(self) -> None:
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import sys; sys.path.insert(0, %r); "
+                    "import container_docker_shim.compose; "
+                    "assert 'container_docker_shim.cli' not in sys.modules"
+                )
+                % str(ROOT / "src"),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_long_syntax_ports_and_rejections(self) -> None:
+        self.assertEqual(
+            compose._compose_port_to_publish(
+                {
+                    "target": 80,
+                    "published": 8080,
+                    "host_ip": "127.0.0.1",
+                    "protocol": "udp",
+                    "mode": "host",
+                }
+            ),
+            "127.0.0.1:8080:80/udp",
+        )
+        self.assertEqual(compose._compose_port_to_publish({"target": 6379}), "0.0.0.0:6379:6379")
+        for bad in (
+            ":80",
+            "127.0.0.1::80",
+            "8000-8005:8000-8005",
+            {"target": 80, "published": ""},
+            {"target": 80, "mode": "ingress"},
+            {"published": 80},
+            {"target": 80, "unknown": 1},
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(compose.ShimError) as ctx:
+                    compose._compose_port_to_publish(bad)
+                self.assertEqual(ctx.exception.code, 64)
+
+    def test_ulimits_mapping_and_list(self) -> None:
+        self.assertEqual(
+            compose._translate_ulimits(
+                {"nproc": 65535, "nofile": {"soft": 20000, "hard": 40000}},
+                service_name="web",
+            ),
+            ["nproc=65535", "nofile=20000:40000"],
+        )
+        self.assertEqual(
+            compose._translate_ulimits(["nofile=1024"], service_name="web"),
+            ["nofile=1024"],
+        )
+        for bad in (
+            {"nproc": True},
+            {"nofile": {"hard": 40000}},
+            {"nofile": {"soft": 100, "bogus": 1}},
+            {"nofile": "not-an-int"},
+            "nofile=1024",
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(compose.ShimError) as ctx:
+                    compose._translate_ulimits(bad, service_name="web")
+                self.assertEqual(ctx.exception.code, 64)
+
+    def test_resolve_service_env_precedence_and_forms(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "a.env").write_text("A=from_a\nB=from_a\nC=from_a\n")
+            (p / "b.env").write_text("B=from_b\nC=from_b\n")
+            prev_host = os.environ.get("TEST_HOST_INHERIT")
+            prev_missing = os.environ.pop("TEST_HOST_MISSING", None)
+            os.environ["TEST_HOST_INHERIT"] = "hostval"
+            try:
+                args = compose._resolve_service_env(
+                    {
+                        "env_file": [
+                            "a.env",
+                            {"path": "b.env", "required": True},
+                            {"path": "missing.env", "required": False},
+                        ],
+                        "environment": {
+                            "C": "from_env",
+                            "EMPTY": "",
+                            "TEST_HOST_INHERIT": None,
+                            "TEST_HOST_MISSING": None,
+                        },
+                    },
+                    tmp,
+                    service_name="web",
+                )
+            finally:
+                if prev_host is None:
+                    os.environ.pop("TEST_HOST_INHERIT", None)
+                else:
+                    os.environ["TEST_HOST_INHERIT"] = prev_host
+                if prev_missing is not None:
+                    os.environ["TEST_HOST_MISSING"] = prev_missing
+            self.assertEqual(
+                args,
+                [
+                    "-e", "A=from_a",
+                    "-e", "B=from_b",
+                    "-e", "C=from_env",
+                    "-e", "EMPTY=",
+                    "-e", "TEST_HOST_INHERIT",
+                ],
+            )
+            with self.assertRaises(compose.ShimError) as ctx:
+                compose._resolve_service_env(
+                    {"env_file": ["does_not_exist.env"]}, tmp, service_name="web"
+                )
+            self.assertEqual(ctx.exception.code, 1)
+
+    def test_resolve_resource_name(self) -> None:
+        self.assertEqual(
+            compose._resolve_resource_name("proj", "net", None, kind="network"),
+            ("proj_net", False),
+        )
+        self.assertEqual(
+            compose._resolve_resource_name("proj", "net", {"name": "custom"}, kind="network"),
+            ("custom", False),
+        )
+        self.assertEqual(
+            compose._resolve_resource_name("proj", "net", {"external": True}, kind="network"),
+            ("net", True),
+        )
+        self.assertEqual(
+            compose._resolve_resource_name(
+                "proj", "net", {"external": True, "name": "corp_net"}, kind="network"
+            ),
+            ("corp_net", True),
+        )
+        self.assertEqual(
+            compose._resolve_resource_name(
+                "proj", "net", {"external": {"name": "legacy_net"}}, kind="network"
+            ),
+            ("legacy_net", True),
+        )
 
 
 # --------------------------------------------------------------------------- #
@@ -1120,6 +1493,490 @@ class ComposeE2ETests(unittest.TestCase):
         )
         self.assertEqual(second.returncode, 0, second.stderr)
         self.assertEqual(hosts_file.read_text(), "127.0.0.1 localhost\n")
+
+    def test_env_file_precedence_and_interpolated_booleans(self) -> None:
+        (self.project / "base.env").write_text("FOO=from_base\nBAR=from_base\n")
+        (self.project / "override.env").write_text("BAR=from_override\n")
+        self.env["HOST_SECRET"] = "topsecret"
+        self.env["RO_FLAG"] = "true"
+        self.env["INIT_FLAG"] = "TRUE"
+        self.env["BOOT_FLAG"] = "false"
+        self.env["REPLICAS_NUM"] = "1"
+        self.write_compose(
+            """
+            services:
+              web:
+                image: nginx:latest
+                read_only: ${RO_FLAG}
+                init: ${INIT_FLAG}
+                x-shim-boot-hosts: ${BOOT_FLAG}
+                depends_on: [db]
+                deploy:
+                  replicas: ${REPLICAS_NUM}
+                env_file:
+                  - base.env
+                  - path: override.env
+                    required: true
+                  - path: optional_missing.env
+                    required: false
+                environment:
+                  BAR: from_env
+                  EMPTY: ""
+                  HOST_SECRET: null
+              db:
+                image: postgres:16
+            """
+        )
+        result = self.docker("compose", "up", "-d")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("deploy.replicas", result.stderr)
+        web = self.load_state()["containers"]["demo-web-1"]
+        self.assertEqual(
+            web["env"],
+            ["FOO=from_base", "BAR=from_env", "EMPTY=", "HOST_SECRET"],
+        )
+        self.assertIn("--read-only", web["flags"])
+        self.assertIn("--init", web["flags"])
+        # x-shim-boot-hosts interpolated to "false" -> not wrapped
+        self.assertIsNone(web["entrypoint"])
+
+    def test_schema_ulimits_ports_volumes_tmpfs_and_shm_size(self) -> None:
+        self.write_compose(
+            """
+            services:
+              app:
+                image: nginx:latest
+                shm_size: 128mb
+                ulimits:
+                  nproc: 65535
+                  nofile:
+                    soft: 20000
+                    hard: 40000
+                ports:
+                  - target: 80
+                    published: 8080
+                    host_ip: 127.0.0.1
+                    protocol: tcp
+                    mode: host
+                tmpfs:
+                  - /run:rw,size=64m
+                volumes:
+                  - type: bind
+                    source: ./cfg
+                    target: /etc/cfg
+                    read_only: true
+                  - type: volume
+                    source: data
+                    target: /var/data
+                    read_only: true
+                  - type: tmpfs
+                    target: /cache
+                    tmpfs:
+                      size: 1000
+            volumes:
+              data: {}
+            """
+        )
+        result = self.docker("compose", "up", "-d")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("tmpfs mount options ignored", result.stderr)
+        self.assertIn("long-syntax tmpfs sub-options ignored", result.stderr)
+        app = self.load_state()["containers"]["demo-app-1"]
+        self.assertEqual(app["shm_size"], "128M")
+        self.assertEqual(app["ulimits"], ["nproc=65535", "nofile=20000:40000"])
+        self.assertEqual(app["ports"], ["127.0.0.1:8080:80/tcp"])
+        self.assertEqual(app["tmpfs"], ["/run", "/cache"])
+        expected_cfg = str((self.project / "cfg").resolve())
+        self.assertEqual(
+            app["mounts"],
+            [
+                ["--mount", f"type=bind,source={expected_cfg},target=/etc/cfg,readonly"],
+                ["--mount", "type=volume,source=demo_data,target=/var/data,readonly"],
+            ],
+        )
+
+        # Empty tmpfs path and anonymous volume must fail with exit 64.
+        self.write_compose(
+            """
+            services:
+              app:
+                image: nginx:latest
+                tmpfs: [":size=64m"]
+            """
+        )
+        bad_tmpfs = self.docker("compose", "up", "-d")
+        self.assertEqual(bad_tmpfs.returncode, 64)
+
+        self.write_compose(
+            """
+            services:
+              app:
+                image: nginx:latest
+                volumes:
+                  - type: volume
+                    target: /anon
+            """
+        )
+        bad_vol = self.docker("compose", "up", "-d")
+        self.assertEqual(bad_vol.returncode, 64)
+
+    def test_external_and_custom_named_networks_and_volumes(self) -> None:
+        # Pre-create external network and external volume (no compose project label).
+        subprocess.run(
+            [str(self.fake), "network", "create", "corp_shared_net"],
+            env=self.env, check=True, capture_output=True,
+        )
+        subprocess.run(
+            [str(self.fake), "volume", "create", "corp_shared_vol"],
+            env=self.env, check=True, capture_output=True,
+        )
+        self.write_compose(
+            """
+            services:
+              app:
+                image: nginx:latest
+                networks: [extnet, customnet]
+                volumes:
+                  - extvol:/ext
+                  - customvol:/custom
+            networks:
+              extnet:
+                external: true
+                name: corp_shared_net
+              customnet:
+                name: my_custom_net
+                labels:
+                  tier: app
+            volumes:
+              extvol:
+                external:
+                  name: corp_shared_vol
+              customvol:
+                name: my_custom_vol
+                labels:
+                  tier: data
+            """
+        )
+        up = self.docker("compose", "up", "-d")
+        self.assertEqual(up.returncode, 0, up.stderr)
+        state = self.load_state()
+        # No unused demo_default created because all selected services specify networks.
+        self.assertNotIn("demo_default", state["networks"])
+        self.assertIn("my_custom_net", state["networks"])
+        self.assertEqual(
+            state["networks"]["my_custom_net"]["configuration"]["labels"],
+            {"com.docker.compose.project": "demo", "tier": "app"},
+        )
+        self.assertEqual(
+            state["networks"]["corp_shared_net"]["configuration"]["labels"],
+            {},
+        )
+        self.assertIn("my_custom_vol", state["volumes"])
+        self.assertEqual(
+            state["volumes"]["my_custom_vol"]["configuration"]["labels"],
+            {"com.docker.compose.project": "demo", "tier": "data"},
+        )
+        self.assertEqual(
+            state["volumes"]["corp_shared_vol"]["configuration"]["labels"],
+            {},
+        )
+
+        # Down -v removes custom-named project resources but preserves external ones.
+        down = self.docker("compose", "down", "-v")
+        self.assertEqual(down.returncode, 0, down.stderr)
+        state = self.load_state()
+        self.assertNotIn("my_custom_net", state["networks"])
+        self.assertNotIn("my_custom_vol", state["volumes"])
+        self.assertIn("corp_shared_net", state["networks"])
+        self.assertIn("corp_shared_vol", state["volumes"])
+
+    def test_build_args_list_target_platforms_labels_and_warnings(self) -> None:
+        self.write_compose(
+            """
+            services:
+              app:
+                build:
+                  context: .
+                  dockerfile: Dockerfile.prod
+                  target: runtime
+                  platforms:
+                    - linux/arm64
+                    - linux/amd64
+                  labels:
+                    org.example.app: demo
+                  args:
+                    - VERSION=1.2.3
+                    - ENV=prod
+                  cache_from:
+                    - type=registry,ref=example/cache
+            """
+        )
+        res = self.docker("compose", "build")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("build.cache_from", res.stderr)
+        build_args = self.load_state()["build_log"][0]
+        self.assertIn("--target", build_args)
+        self.assertIn("runtime", build_args)
+        self.assertEqual(build_args.count("--platform"), 2)
+        self.assertIn("org.example.app=demo", build_args)
+        self.assertIn("VERSION=1.2.3", build_args)
+        self.assertIn("ENV=prod", build_args)
+
+        # Unknown build subkey fails exit 64.
+        self.write_compose(
+            """
+            services:
+              app:
+                build:
+                  context: .
+                  bogus_opt: true
+            """
+        )
+        bad = self.docker("compose", "build")
+        self.assertEqual(bad.returncode, 64)
+
+    def test_allowlist_validation_and_warnings(self) -> None:
+        for body in (
+            "include:\n  - other.yml\nservices:\n  a:\n    image: x\n",
+            "servcies:\n  a:\n    image: x\n",
+            "services:\n  a:\n    image: x\n    network_mode: host\n",
+            "services:\n  a:\n    image: x\n    profiles: [debug]\n",
+            "services:\n  a:\n    imge: nginx\n",
+        ):
+            with self.subTest(body=body):
+                self.write_compose(body)
+                res = self.docker("compose", "config")
+                self.assertEqual(res.returncode, 64, res.stderr)
+
+        # Known unsupported keys warn once per service and succeed.
+        self.write_compose(
+            """
+            version: "3.9"
+            secrets:
+              my_secret: {}
+            services:
+              a:
+                image: nginx:latest
+                logging:
+                  driver: json-file
+                expose: ["80"]
+                stop_signal: SIGTERM
+                x-custom: ok
+            """
+        )
+        res = self.docker("compose", "up", "-d")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("'secrets' ignored", res.stderr)
+        self.assertIn("'logging' ignored", res.stderr)
+        self.assertIn("'expose' ignored", res.stderr)
+        self.assertIn("'stop_signal' ignored", res.stderr)
+
+    def test_cli_dispatch_contract_fixes(self) -> None:
+        self.write_compose(
+            """
+            services:
+              web:
+                image: nginx:${TAG:-latest}
+            """
+        )
+        # config and ls reject flags and positionals with exit 64
+        self.assertEqual(self.docker("compose", "config", "--bogus").returncode, 64)
+        self.assertEqual(self.docker("compose", "config", "extra").returncode, 64)
+        self.assertEqual(self.docker("compose", "ls", "--bogus").returncode, 64)
+        self.assertEqual(self.docker("compose", "ls", "extra").returncode, 64)
+
+        # Multiple -f / --file rejected with exit 64
+        multi_f = self.docker("compose", "-f", "docker-compose.yml", "-f", "other.yml", "config")
+        self.assertEqual(multi_f.returncode, 64)
+
+        # Inline --env-file=PATH and --project-directory=DIR
+        custom_env = self.root / "custom.env"
+        custom_env.write_text("TAG=1.27\n")
+        cfg = self.docker(
+            "compose",
+            f"--project-directory={self.project}",
+            f"--env-file={custom_env}",
+            "config",
+        )
+        self.assertEqual(cfg.returncode, 0, cfg.stderr)
+        self.assertIn("nginx:1.27", cfg.stdout)
+
+        # Missing explicit --env-file fails exit 1
+        missing_env = self.docker("compose", "--env-file=missing.env", "config")
+        self.assertEqual(missing_env.returncode, 1)
+
+        # resolved_name() must NOT swallow broken YAML when COMPOSE_PROJECT_NAME is unset
+        no_proj_env = {k: v for k, v in self.env.items() if k != "COMPOSE_PROJECT_NAME"}
+        (self.project / "docker-compose.yml").write_text("services:\n\tbad_tab: 1\n")
+        broken_ps = subprocess.run(
+            [sys.executable, str(DOCKER), "compose", "ps"],
+            text=True,
+            capture_output=True,
+            env=no_proj_env,
+            cwd=str(self.project),
+            check=False,
+        )
+        self.assertEqual(broken_ps.returncode, 64)
+
+    def test_unknown_service_names_rejected_across_verbs(self) -> None:
+        self.write_compose(
+            """
+            services:
+              web:
+                image: nginx:latest
+            """
+        )
+        self.assertEqual(self.docker("compose", "up", "-d").returncode, 0)
+        for cmd in (
+            ("compose", "up", "-d", "web", "bogus"),
+            ("compose", "build", "bogus"),
+            ("compose", "down", "bogus"),
+            ("compose", "logs", "bogus"),
+        ):
+            with self.subTest(cmd=cmd):
+                res = self.docker(*cmd)
+                self.assertEqual(res.returncode, 1, res.stderr)
+
+        # Without compose file, down bogus must also fail exit 1 against labeled containers.
+        (self.project / "docker-compose.yml").unlink()
+        res_nofile = self.docker("compose", "down", "bogus")
+        self.assertEqual(res_nofile.returncode, 1)
+
+    def test_up_preflight_preserves_existing_containers_on_failure_and_propagates_rm_error(self) -> None:
+        self.write_compose(
+            """
+            services:
+              app:
+                image: app:v1
+                build: .
+            """
+        )
+        self.assertEqual(self.docker("compose", "up", "-d").returncode, 0)
+        self.assertIn("demo-app-1", self.load_state()["containers"])
+
+        # Build failure during `up --build` must NOT remove existing container!
+        self.env["FAKE_BUILD_FAIL"] = "1"
+        try:
+            failed_build = self.docker("compose", "up", "-d", "--build")
+            self.assertNotEqual(failed_build.returncode, 0)
+            self.assertIn("demo-app-1", self.load_state()["containers"])
+        finally:
+            self.env.pop("FAKE_BUILD_FAIL", None)
+
+        # Missing external network must NOT remove existing container!
+        self.write_compose(
+            """
+            services:
+              app:
+                image: app:v1
+                networks: [missing_ext]
+            networks:
+              missing_ext:
+                external: true
+            """
+        )
+        missing_ext = self.docker("compose", "up", "-d")
+        self.assertEqual(missing_ext.returncode, 1)
+        self.assertIn("demo-app-1", self.load_state()["containers"])
+
+        # Failing rm during recreate must propagate non-zero exit code.
+        self.write_compose(
+            """
+            services:
+              app:
+                image: app:v1
+            """
+        )
+        self.env["FAKE_RM_FAIL"] = "demo-app-1"
+        try:
+            rm_fail = self.docker("compose", "up", "-d")
+            self.assertNotEqual(rm_fail.returncode, 0)
+        finally:
+            self.env.pop("FAKE_RM_FAIL", None)
+
+    def test_down_uses_reverse_dependency_order(self) -> None:
+        self.write_compose(
+            """
+            services:
+              web:
+                image: nginx:latest
+                depends_on: [api]
+              api:
+                image: api:latest
+                depends_on: [db]
+              db:
+                image: postgres:16
+            """
+        )
+        self.assertEqual(self.docker("compose", "up", "-d").returncode, 0)
+        self.clear_action_log()
+        down = self.docker("compose", "down")
+        self.assertEqual(down.returncode, 0, down.stderr)
+        removed = [
+            action[1]
+            for action in self.load_state()["action_log"]
+            if action[0] == "rm"
+        ]
+        self.assertEqual(removed, ["demo-web-1", "demo-api-1", "demo-db-1"])
+
+    def test_exec_auto_detects_non_tty_and_keeps_interactive(self) -> None:
+        self.write_compose(
+            """
+            services:
+              web:
+                image: nginx:latest
+            """
+        )
+        self.assertEqual(self.docker("compose", "up", "-d").returncode, 0)
+        # Running under capture_output=True has non-TTY stdin/stdout -> omits -t, keeps -i.
+        res = self.docker("compose", "exec", "web", "echo", "hi")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        last = self.load_state()["exec_log"][-1]
+        self.assertIn("-i", last["flags"])
+        self.assertNotIn("-t", last["flags"])
+
+        # Detached exec passes --detach and neither -i nor -t.
+        det = self.docker("compose", "exec", "-d", "web", "true")
+        self.assertEqual(det.returncode, 0, det.stderr)
+        last_det = self.load_state()["exec_log"][-1]
+        self.assertIn("--detach", last_det["flags"])
+        self.assertNotIn("-i", last_det["flags"])
+        self.assertNotIn("-t", last_det["flags"])
+
+    def test_stream_logs_cleans_up_children_on_sigint(self) -> None:
+        import signal
+        import time
+
+        self.write_compose(
+            """
+            services:
+              web:
+                image: nginx:latest
+              db:
+                image: postgres:16
+            """
+        )
+        self.assertEqual(self.docker("compose", "up", "-d").returncode, 0)
+        stream_env = {**self.env, "FAKE_LOGS_STREAM": "1"}
+        proc = subprocess.Popen(
+            [sys.executable, str(DOCKER), "compose", "logs", "-f"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=stream_env,
+            cwd=str(self.project),
+        )
+        assert proc.stdout is not None
+        # Wait for at least one streamed line so child processes are active.
+        line = proc.stdout.readline()
+        self.assertIn("| line from demo-", line)
+        time.sleep(0.1)
+        proc.send_signal(signal.SIGINT)
+        rc = proc.wait(timeout=5)
+        proc.stdout.close()
+        if proc.stderr is not None:
+            proc.stderr.close()
+        self.assertEqual(rc, 130)
 
 
 if __name__ == "__main__":
