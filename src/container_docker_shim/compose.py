@@ -1003,7 +1003,24 @@ def refresh_hosts_for_started_containers(idents: list[str]) -> None:
                 )
             services[str(service)] = {"container_name": str(name)}
         project = Project(project_name, {"services": services}, os.getcwd())
-        _inject_etc_hosts(project, project.topo_sorted())
+        # Freshly started containers can take a beat to publish network info.
+        net_info: dict[str, list[NetworkAttachment]] = {}
+        started_names = {
+            str(row.get("name") or row.get("id"))
+            for row in rows
+            if (row.get("labels") or {}).get(LABEL_PROJECT) == project_name
+            and any(matches(row, ident) for ident in idents)
+        }
+        for name in sorted(started_names):
+            networks = _container_networks(name)
+            if not networks:
+                for _ in range(3):
+                    time.sleep(0.3)
+                    networks = _container_networks(name)
+                    if networks:
+                        break
+            net_info[name] = networks
+        _inject_etc_hosts(project, project.topo_sorted(), net_info)
 
 
 def _all_projects() -> dict[str, list[dict[str, Any]]]:
@@ -1245,19 +1262,28 @@ def _boot_hosts_lines(
     return lines
 
 
+_BOOT_HOSTS_SENTINEL = "/etc/.docker-for-apple-container-boot-hosts"
+
+
 def _boot_hosts_script(lines: list[str]) -> str:
-    """A /bin/sh prelude: write ``lines`` into /etc/hosts, then exec the real argv.
+    """A /bin/sh prelude: write ``lines`` into /etc/hosts once on initial boot.
 
     The real argv rides in as ``"$@"`` so it never needs quoting into the
-    script. Append failures (read-only fs, non-root USER, no grep) must not
-    stop the container from booting — hence the blanket ``|| true``.
+    script. Because Apple ``container`` regenerates /etc/hosts and can reassign
+    peer IPs on stop/start or restart while keeping the container's rootfs, a
+    container-local sentinel ensures the baked creation-time IPs only apply on
+    the first boot; subsequent starts rely on post-start host refresh instead
+    of injecting stale or reassigned peer addresses.
     """
     entries = " ".join(shlex.quote(line) for line in lines)
+    sentinel = shlex.quote(_BOOT_HOSTS_SENTINEL)
     return (
+        f"if [ ! -e {sentinel} ]; then "
         "{ for l in " + entries + "; do "
         'grep -qxF "$l" /etc/hosts || printf \'%s\\n\' "$l" >> /etc/hosts; '
-        "done; } 2>/dev/null || true; "
-        'exec "$@"'
+        f"done; : > {sentinel}; "
+        "} 2>/dev/null || true; "
+        'fi; exec "$@"'
     )
 
 
@@ -1388,17 +1414,22 @@ def _inject_etc_hosts(
             + ")([[:space:]]|$)"
         )
         # Rewrite: strip every line mentioning a managed name, append fresh
-        # ones. grep -v exiting 1 (nothing left) is fine — appends still run.
+        # ones. grep -v exiting 1 (nothing left) is fine, while exit >1 aborts
+        # before /etc/hosts is touched. Preserve the write exit code across
+        # cleanup so permission/read-only failures trigger the cp fallback.
         appends = "".join(
-            f"; printf '%s\\n' {shlex.quote(line)} >> \"$tmp\"" for line in lines
+            f'printf \'%s\\n\' {shlex.quote(line)} >> "$tmp" || {{ rc=$?; rm -f "$tmp"; exit "$rc"; }}; '
+            for line in lines
         )
         script = (
-            'tmp="$(mktemp)"; '
-            f'grep -vE {shlex.quote(pattern)} /etc/hosts > "$tmp"'
+            'tmp="$(mktemp)" || exit 1; '
+            f'grep -vE {shlex.quote(pattern)} /etc/hosts > "$tmp"; '
+            'rc=$?; '
+            'if [ "$rc" -gt 1 ]; then rm -f "$tmp"; exit "$rc"; fi; '
             + appends
-            + '; cat "$tmp" > /etc/hosts; rm -f "$tmp"'
+            + 'cat "$tmp" > /etc/hosts; rc=$?; rm -f "$tmp"; exit "$rc"'
         )
-        result = _run_container_capture(["exec", name, "sh", "-c", script])
+        result = _run_container_capture(["exec", "--user", "0", name, "sh", "-c", script])
         if result.returncode != 0 and not _cp_hosts_fallback(name, lines, managed):
             _warn(
                 f"could not write /etc/hosts in {name} (no shell in image, or "
