@@ -105,7 +105,11 @@ verified Apple equivalent exists, the shim refuses it explicitly.
   prints the new container ID
 - `docker ps -a --filter ... --format ...` with Docker-shaped default columns,
   JSON lines, and bounded templates. Stateless filters cover `id`, `name`,
-  `label`, `status`, `ancestor`, `network`, and `volume`.
+  `label`, `status`, `ancestor`, `network`, and `volume`: repeated `label=`
+  filters are AND-ed, repeated same-key filters for the other keys are OR-ed,
+  and distinct keys are AND-ed. `name=` matches by regex (with or without a
+  leading `/`), `ancestor=` matches image reference, repository, `repo:tag`,
+  or image ID / 12-char short ID prefix, and `-q` overrides `--format`.
 - `docker inspect [--type container] [-f|--format TEMPLATE] CONTAINER...`
 - `docker container inspect ...` is an alias for `docker inspect`
 - `docker port CONTAINER [PRIVATE_PORT[/PROTO]]` and
@@ -118,6 +122,10 @@ verified Apple equivalent exists, the shim refuses it explicitly.
   user, environment, environment-file, and working-directory options
 - `docker stop [-s SIGNAL] [-t N] CONTAINER...`
 - `docker rm [-f] CONTAINER`
+
+Translated commands accept combined short flags (such as `-aq`, `-dit`, `-af`,
+`-fn50`) and attached short option values (such as `-eFOO=bar`, `-m512m`)
+before positional arguments.
 
 `docker inspect` supports a deliberate template subset: case-sensitive field
 paths, optional whitespace, multiple expressions mixed with literal text, and
@@ -153,6 +161,10 @@ configuration, and root filesystem layers. Image-list templates support
   Note: Apple `container export` requires the container to be **stopped**
   (Docker also exports running ones). The shim surfaces Apple's "container
   is not stopped" error rather than silently stopping it for you.
+- `docker commit CONTAINER REPOSITORY[:TAG]` and `docker container commit ...`
+  map directly onto `container commit`. Docker metadata and pause flags
+  (`-a`/`--author`, `-c`/`--change`, `-m`/`--message`, `-p`/`--pause`,
+  `--no-pause`) have no Apple equivalent and are refused with exit 64.
 - `docker login [-u USER] [--password-stdin] SERVER` and `docker logout SERVER`
   delegate to `container registry login/logout`. **Apple stores the
   credential. The shim keeps nothing.** Docker `-p/--password` is refused in
@@ -195,11 +207,17 @@ when available, then fall back to stable service-name order from labels.
 - **Project name** resolves like Docker: `-p NAME` → `COMPOSE_PROJECT_NAME` →
   the file's `name:` → the directory basename.
 - **Common runtime verbs remain stateless.** `exec` resolves one service to its
-  labeled container and defaults to Compose's interactive TTY behavior (`-T`
-  disables the TTY). `start` runs dependencies first; `stop` and `rm` run in
-  reverse order; `restart` stops in reverse and starts forward. Without a file,
-  service-name sorting supplies a deterministic order. `rm` never prompts;
-  `-f` is accepted, and `-s/--stop` stops running services before removal.
+  labeled container, defaults to interactive mode, and allocates a TTY only
+  when both stdin and stdout are TTYs (`-T` disables the TTY). `start` runs
+  dependencies first; `down`, `stop`, and `rm` run in reverse dependency order;
+  `restart` stops in reverse and starts forward. Without a file, service-name
+  sorting supplies a deterministic order. `rm` never prompts; `-f` is accepted,
+  and `-s/--stop` stops running services before removal.
+- **Environment precedence.** Project-level `--env-file` (or `.env`) feeds
+  YAML interpolation, with shell environment taking precedence. Per-service
+  `env_file` entries (string or `{path, required}`) load in declaration order
+  and are overridden by `environment:` on top; bare/null keys inherit from the
+  host environment without emitting empty values.
 - **Pull uses declared images.** `compose pull [SERVICE...]` reads the file and
   forwards each selected service image to Apple's image pull. Build-only
   services are skipped with a clear warning instead of being built implicitly.
@@ -242,31 +260,47 @@ when available, then fall back to stable service-name order from labels.
   Bare `docker run` is left alone, since injecting into a possibly short-lived
   container would race its exit (Apple has no `--add-host` flag to set it at
   creation, so it must be done via a post-start `exec`).
-- **Named volumes** map onto Apple-native volumes (`container volume create`),
-  scoped as `<project>_<volume>`. Host-path mounts become bind mounts, with
-  relative paths resolved against the compose file's directory.
-- **Teardown is self-coherent.** `down` removes the project's containers (found
-  by label), then removes the network (and with `-v`, the volumes) **only if the
-  shim created them** (verified via the project label), never external ones.
-- **`up` is idempotent**: it removes the project's previous containers before
-  recreating, so re-running never accumulates duplicates.
-- **YAML** is parsed by a small dependency-free subset parser (block maps and
-  sequences, flow collections, quoted scalars, comments, and `${VAR:-default}`
-  interpolation). Anchors, multi-document streams, and `|`/`>` block scalars are
-  out of scope.
+- **Networks and volumes** honor `external: true`, `external: {name: ...}`, and
+  custom `name:`. External resources must already exist (verified via inspect,
+  never created or labeled); non-external ones default to `<project>_<name>`
+  (or their custom `name:`) with the project label. An implicit
+  `<project>_default` network is created only when at least one selected
+  service omits `networks:`. Named volumes mount via Apple `--mount
+  type=volume,...` (supporting `read_only`), host-path mounts become bind
+  mounts relative to the compose directory, and long-syntax `bind`, `volume`,
+  and `tmpfs` entries are supported.
+- **Teardown is self-coherent.** `down` removes the project's containers in
+  reverse dependency order (found by label), then removes networks (and with
+  `-v`, volumes) **only if the shim created them** (verified via the project
+  label), never external ones.
+- **`up` is idempotent and preflighted**: specs, env files, external resources,
+  and image builds are validated before existing containers are removed, so
+  failed preflights or builds leave running containers untouched.
+- **YAML 1.2 subset** is parsed by a dependency-free parser (block maps and
+  sequences, flow collections, escaped quoted scalars, comments, and full
+  `${VAR:-default}` / `${VAR-default}` / `${VAR:?msg}` / `${VAR?msg}` /
+  `${VAR:+alt}` / `${VAR+alt}` nested interpolation). YAML 1.2 booleans and
+  numbers are strict (`yes`/`no`/`on`/`off` and leading-zero tokens stay
+  strings). Unsupported YAML constructs (anchors, aliases, merge keys `<<`,
+  multi-document streams `---`/`...`, tab indentation, and `|`/`>` block
+  scalars) fail loudly with exit 64 instead of being misparsed.
 
-Compose keys with no Apple equivalent (the service-level `restart` policy,
-`healthcheck`, `privileged`, `hostname`, `secrets`, `configs`, `deploy`
-replicas, `extra_hosts`, network aliases, and `depends_on` conditions beyond
-`service_started`) are parsed but ignored, with a one-line warning per service
-so behavior is never silently misrepresented.
+Known Compose keys with no Apple equivalent (`restart`, `healthcheck`,
+`privileged`, `hostname`, `secrets`, `configs`, `deploy.replicas`,
+`extra_hosts`, `devices`, `sysctls`, `logging`, `expose`, `stop_signal`,
+`stop_grace_period`, `domainname`, `mac_address`, `security_opt`, `pids_limit`,
+`mem_reservation`, network aliases, and `depends_on` conditions beyond
+`service_started`) are parsed and ignored with a one-line warning per service.
+Unsupported structural options (`include`, `network_mode`, `profiles`, multiple
+`-f`/`--file` flags, empty/range ports, anonymous volumes, and unknown typos)
+fail explicitly with exit 64.
 `compose run`, scaling, health-gated dependencies, network aliases, and
 anonymous-volume removal remain intentionally out of scope.
 
 ### Refused, by design
 
 Commands and flags with no verified Apple equivalent fail loudly:
-`docker system events` (a stateful watcher), `docker commit`/`diff`/`rename`/
+`docker system events` (a stateful watcher), `docker diff`/`rename`/
 `history`/`import` (no Apple equivalent), `docker run --network=none`,
 `docker run --add-host/--hostname`, and any unknown command.
 
@@ -275,8 +309,14 @@ Commands and flags with no verified Apple equivalent fail loudly:
 - `--security-opt`, `--pids-limit`, and `--storage-opt` on `run` are accepted as
   **silent no-ops**. Apple `container` documents no equivalent, so a container
   may be less constrained than the flag implies.
-- `docker run -v host:ctr:ro` becomes an Apple `--mount` bind (only `ro` mode is
-  honored). `--tmpfs` option suffixes are reduced to the mount path.
+- `docker run -v` maps host-path sources (`.`, `/`, `~`, or containing `/`) to
+  Apple `--mount type=bind,...` and bare volume names to
+  `--mount type=volume,...`. Both `ro` and `rw` modes are honored; conflicting
+  `ro`+`rw` modes and commas in mount paths are refused, and other Docker mode
+  suffixes are ignored. `--tmpfs` option suffixes are reduced to the mount path.
+- Explicit `--mount` values reject CSV-quoted syntax (`"`) and falsy readonly
+  directives (`readonly=false`, `readonly=0`, `ro=false`, `ro=0`), which Apple
+  `container` does not handle safely.
 
 ## State
 

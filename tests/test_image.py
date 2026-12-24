@@ -159,6 +159,124 @@ class ImagePresentationTests(test_cli.ShimCLITestCase):
         self.assertEqual(unsupported.stdout, "")
         self.assertIn("unsupported image list field: .Containers", unsupported.stderr)
 
+    def test_image_list_quiet_overrides_format_including_table(self) -> None:
+        result = self.docker("images", "-q", "--format", "table {{.Repository}}")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), ["bbbbbbbbbbbb", "cccccccccccc"])
+
+    def test_image_json_validation_rejects_malformed_payloads_without_leaks(self) -> None:
+        self.docker("create", "--name", "fixture", "alpine", "true")
+        valid_base = {
+            "id": "sha256:" + "b" * 64,
+            "configuration": {
+                "name": "example/app:1.0",
+                "creationDate": "2026-01-02T03:04:05Z",
+                "descriptor": {
+                    "digest": "sha256:" + "b" * 64,
+                    "size": 100,
+                },
+            },
+            "variants": [
+                {
+                    "platform": {"os": "linux", "architecture": "arm64"},
+                    "size": 100,
+                    "config": {
+                        "architecture": "arm64",
+                        "os": "linux",
+                        "created": "2026-01-02T03:04:05Z",
+                        "config": {
+                            "Entrypoint": ["/bin/sh"],
+                            "Cmd": ["-c", "true"],
+                            "Env": ["A=1"],
+                            "WorkingDir": "/",
+                            "User": "0",
+                            "Labels": {"k": "v"},
+                        },
+                        "rootfs": {"type": "layers", "diff_ids": ["sha256:" + "f" * 64]},
+                    },
+                }
+            ],
+        }
+
+        def mutated(mutate_fn: object) -> list[dict[str, object]]:
+            clone = json.loads(json.dumps(valid_base))
+            assert callable(mutate_fn)
+            mutate_fn(clone)
+            return [clone]
+
+        # Empty name "" is allowed (<none>) and empty variants [] works without --platform.
+        empty_name_empty_variants = mutated(
+            lambda d: (
+                d["configuration"].update({"name": "", "creationDate": None}),
+                d.update({"variants": []}),
+            )
+        )
+        self.update_fake_state(image_payload=empty_name_empty_variants)
+        ls_none = self.docker("images", "--format=json")
+        self.assertEqual(ls_none.returncode, 0, ls_none.stderr)
+        row = json.loads(ls_none.stdout)
+        self.assertEqual(row["Repository"], "<none>")
+        self.assertEqual(row["Tag"], "<none>")
+
+        insp_empty = self.docker("image", "inspect", "example/app:1.0")
+        self.assertEqual(insp_empty.returncode, 0, insp_empty.stderr)
+        [insp_obj] = json.loads(insp_empty.stdout)
+        self.assertEqual(insp_obj["RepoTags"], [])
+
+        # Empty variants with --platform must fail clearly with exit 1.
+        insp_plat = self.docker(
+            "image", "inspect", "--platform", "linux/arm64", "example/app:1.0"
+        )
+        self.assertEqual(insp_plat.returncode, 1)
+        self.assertIn("no platform matching linux/arm64", insp_plat.stderr)
+
+        secret = "TOP-SECRET-VALUE"
+        bad_common = (
+            ("missing_configuration", mutated(lambda d: d.pop("configuration"))),
+            ("bad_configuration", mutated(lambda d: d.update({"configuration": secret}))),
+            ("missing_descriptor", mutated(lambda d: d["configuration"].pop("descriptor"))),
+            ("empty_digest", mutated(lambda d: d["configuration"]["descriptor"].update({"digest": ""}))),
+            ("non_str_digest", mutated(lambda d: d["configuration"]["descriptor"].update({"digest": 123}))),
+            ("missing_name", mutated(lambda d: d["configuration"].pop("name"))),
+            ("non_str_name", mutated(lambda d: d["configuration"].update({"name": [secret]}))),
+            ("bad_creation_date", mutated(lambda d: d["configuration"].update({"creationDate": 42}))),
+            ("bool_size", mutated(lambda d: d["configuration"]["descriptor"].update({"size": True}))),
+            ("negative_size", mutated(lambda d: d["configuration"]["descriptor"].update({"size": -5}))),
+            ("str_size", mutated(lambda d: d["configuration"]["descriptor"].update({"size": secret}))),
+        )
+        for label, payload in bad_common:
+            self.update_fake_state(image_payload=payload)
+            for cmd in (("images",), ("image", "inspect", "example/app:1.0")):
+                with self.subTest(label=label, cmd=cmd):
+                    res = self.docker(*cmd)
+                    self.assertNotEqual(res.returncode, 0)
+                    self.assertEqual(res.stdout, "")
+                    self.assertIn("expected Apple container 1.8.0", res.stderr)
+                    self.assertNotIn(secret, res.stderr)
+
+        bad_inspect_only = (
+            ("missing_variants", mutated(lambda d: d.pop("variants"))),
+            ("bad_variants_type", mutated(lambda d: d.update({"variants": secret}))),
+            ("bad_variant_element", mutated(lambda d: d.update({"variants": [secret]}))),
+            ("bad_platform_type", mutated(lambda d: d["variants"][0].update({"platform": secret}))),
+            ("bad_platform_os", mutated(lambda d: d["variants"][0]["platform"].update({"os": 1}))),
+            ("bool_variant_size", mutated(lambda d: d["variants"][0].update({"size": False}))),
+            ("bad_variant_config", mutated(lambda d: d["variants"][0].update({"config": secret}))),
+            ("bad_inner_config", mutated(lambda d: d["variants"][0]["config"].update({"config": secret}))),
+            ("bad_entrypoint", mutated(lambda d: d["variants"][0]["config"]["config"].update({"Entrypoint": secret}))),
+            ("bad_labels", mutated(lambda d: d["variants"][0]["config"]["config"].update({"Labels": [secret]}))),
+            ("bad_rootfs", mutated(lambda d: d["variants"][0]["config"].update({"rootfs": secret}))),
+            ("bad_diff_ids", mutated(lambda d: d["variants"][0]["config"]["rootfs"].update({"diff_ids": [123]}))),
+        )
+        for label, payload in bad_inspect_only:
+            self.update_fake_state(image_payload=payload)
+            with self.subTest(label=label):
+                res = self.docker("image", "inspect", "example/app:1.0")
+                self.assertNotEqual(res.returncode, 0)
+                self.assertEqual(res.stdout, "")
+                self.assertIn("expected Apple container 1.8.0", res.stderr)
+                self.assertNotIn(secret, res.stderr)
+
 
 if __name__ == "__main__":
     import unittest
